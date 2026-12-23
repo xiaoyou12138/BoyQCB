@@ -52,23 +52,24 @@ func ResolvePlaylist(client *http.Client, masterURL, ua string, timeout time.Dur
 func ResolvePlaylistOpt(client *http.Client, masterURL, ua string, timeout time.Duration,
 	mode, pick, fixedSub string) (*Playlist, error) {
 
-	content, err := Fetch(client, masterURL, ua, timeout)
+	content, finalURL, err := FetchWithFinalURL(client, masterURL, ua, timeout)
 	if err != nil {
 		return nil, err
 	}
-	base := DirOf(masterURL)
+	// 列表可能经过跨域重定向；相对子索引/片段地址要基于重定向后的最终地址解析。
+	base := DirOf(finalURL)
 	single := func(c string) *Playlist {
-		return &Playlist{URL: masterURL, Base: base, Content: c, Master: false, IsSingle: true}
+		return &Playlist{URL: finalURL, Base: base, Content: c, Master: false, IsSingle: true}
 	}
 
 	// 固定子路径模式
 	if mode == "fixed" && strings.TrimSpace(fixedSub) != "" {
-		sub := AbsURL(masterURL, fixedSub)
-		sc, err := Fetch(client, sub, ua, timeout)
+		sub := AbsURL(finalURL, fixedSub)
+		sc, finalSub, err := FetchWithFinalURL(client, sub, ua, timeout)
 		if err != nil {
 			return nil, err
 		}
-		return &Playlist{URL: sub, Base: DirOf(sub), Content: sc, Master: true}, nil
+		return &Playlist{URL: finalSub, Base: DirOf(finalSub), Content: sc, Master: true}, nil
 	}
 	if mode == "single" {
 		return single(content), nil
@@ -80,8 +81,8 @@ func ResolvePlaylistOpt(client *http.Client, masterURL, ua string, timeout time.
 	}
 
 	picked := chooseStream(streams, pick)
-	sub := AbsURL(masterURL, picked.URI)
-	sc, err := Fetch(client, sub, ua, timeout)
+	sub := AbsURL(finalURL, picked.URI)
+	sc, finalSub, err := FetchWithFinalURL(client, sub, ua, timeout)
 	if err != nil {
 		// 子索引抓取失败时回退到单级，避免整链失败
 		return single(content), nil
@@ -91,17 +92,17 @@ func ResolvePlaylistOpt(client *http.Client, masterURL, ua string, timeout time.
 	for depth < 2 && len(parseStreams(sc)) > 0 && len(ParseSegmentsRaw(sc)) == 0 {
 		subStreams := parseStreams(sc)
 		p2 := chooseStream(subStreams, pick)
-		sub2 := AbsURL(sub, p2.URI)
-		sc2, err2 := Fetch(client, sub2, ua, timeout)
+		sub2 := AbsURL(finalSub, p2.URI)
+		sc2, finalSub2, err2 := FetchWithFinalURL(client, sub2, ua, timeout)
 		if err2 != nil {
 			break
 		}
-		sub, sc, picked = sub2, sc2, p2
+		finalSub, sc, picked = finalSub2, sc2, p2
 		depth++
 	}
 
 	return &Playlist{
-		URL: sub, Base: DirOf(sub), Content: sc,
+		URL: finalSub, Base: DirOf(finalSub), Content: sc,
 		Master: true, IsSingle: false, Streams: streams, Picked: &picked,
 	}, nil
 }
