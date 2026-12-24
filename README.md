@@ -1,7 +1,7 @@
 
 # dytt_parser_go — M3U8 广告检测/剔除后台（Go 版）
 
-> 当前版本：`1.2.0`（版本号定义于 `internal/core/types.go` 的 `Version`，前端取自 `/admin/api/me`）
+> 当前版本：`1.3.3-rc.1`（临时预发布；版本号定义于 `internal/core/types.go` 的 `Version`，前端取自 `/admin/api/me`）
 
 单二进制后台服务：解析资源站 m3u8 播放列表，识别并剔除广告片段，输出净化后的播放列表供播放器/采集器直连；
 同时提供站点规则管理、播放域名发现、片段人工标记与规则学习等后台能力。
@@ -141,5 +141,4 @@ Boyqcb.exe -cmd=clear-cache -clear=all      # all / expired / days=N
 2. 点「学习」查看统计、时长指纹、哈希组与重复命中；
 3. 勾选需要的指纹写回站点规则（自动备份 `rules.json`）；
 4. 重新解析同一影片验证剔除效果。
-
 

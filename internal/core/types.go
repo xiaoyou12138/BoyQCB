@@ -1,4 +1,4 @@
-﻿package core
+package core
 
 import (
 	"fmt"
@@ -7,7 +7,7 @@ import (
 )
 
 // 版本号
-const Version = "1.3.2"
+const Version = "1.3.3-rc.1"
 
 // Settings 全局运行配置（对应 PHP rules.php 中的各全局量）
 type Settings struct {
