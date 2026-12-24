@@ -30,18 +30,33 @@ func (s *Server) handleTestMarks(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPost:
 		var body struct {
-			SiteID    string          `json:"site_id"`
-			SiteName  string          `json:"site_name"`
-			URL       string          `json:"url"`
-			SubURL    string          `json:"sub_url"`
-			TotalSegs int             `json:"total_segs"`
-			Hits      [][2]int        `json:"hits"`
-			Segs      []store.MarkSeg `json:"segs"`
-			Note      string          `json:"note"`
+			SiteID    string            `json:"site_id"`
+			SiteName  string            `json:"site_name"`
+			URL       string            `json:"url"`
+			SubURL    string            `json:"sub_url"`
+			TotalSegs int               `json:"total_segs"`
+			Hits      [][2]int          `json:"hits"`
+			Segs      []store.MarkSeg   `json:"segs"`
+			Ranges    []store.MarkRange `json:"ranges"`
+			Note      string            `json:"note"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusOK, map[string]interface{}{"code": 400, "msg": "标记 JSON 格式错误"})
+			return
+		}
 		if body.URL == "" {
 			writeJSON(w, http.StatusOK, map[string]interface{}{"code": 403, "msg": "缺少 url"})
+			return
+		}
+		// 老前端不发送 ranges；字段缺失不等于“清空段内标记”，不能用 nil 覆盖。
+		if body.Ranges == nil {
+			oldKey := store.MarkKey(body.SiteID, body.URL)
+			if old := s.marks.Get(oldKey); old != nil {
+				body.Ranges = old.Ranges
+			}
+		}
+		if msg := validateMarkRanges(body.Ranges, body.TotalSegs); msg != "" {
+			writeJSON(w, http.StatusOK, map[string]interface{}{"code": 403, "msg": msg})
 			return
 		}
 		rec := &store.MarkRecord{
@@ -52,11 +67,12 @@ func (s *Server) handleTestMarks(w http.ResponseWriter, r *http.Request) {
 			TotalSegs: body.TotalSegs,
 			Hits:      body.Hits,
 			Segs:      body.Segs,
+			Ranges:    body.Ranges,
 			Note:      body.Note,
 		}
 		s.marks.Save(rec)
-		s.logger.Write("INFO", "admin", fmt.Sprintf("保存片段标记 %s：%d 段（站点 %s）",
-			body.URL, len(body.Segs), body.SiteName))
+		s.logger.Write("INFO", "admin", fmt.Sprintf("保存片段标记 %s：%d 段、%d 个段内区间（站点 %s）",
+			body.URL, len(body.Segs), len(body.Ranges), body.SiteName))
 		writeJSON(w, http.StatusOK, map[string]interface{}{"code": 200, "msg": "已保存", "data": rec})
 
 	case http.MethodGet:
@@ -97,15 +113,27 @@ func learnSegs(in []store.MarkSeg) []core.LearnSeg {
 	return out
 }
 
+func learnRanges(in []store.MarkRange) []core.LearnRange {
+	out := make([]core.LearnRange, 0, len(in))
+	for _, m := range in {
+		out = append(out, core.LearnRange{
+			Index: m.Index, Dur: m.Dur, Start: m.Start, End: m.End, URL: m.URL,
+			Kind: m.Kind, WasAd: m.WasAd,
+		})
+	}
+	return out
+}
+
 // handleLearnSuggest 把标记归并成区间，产出候选时长指纹，并与站点现有指纹比对
 func (s *Server) handleLearnSuggest(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		SiteID string          `json:"site_id"`
-		Segs   []store.MarkSeg `json:"segs"`
+		SiteID string            `json:"site_id"`
+		Segs   []store.MarkSeg   `json:"segs"`
+		Ranges []store.MarkRange `json:"ranges"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	if len(body.Segs) == 0 {
-		writeJSON(w, http.StatusOK, map[string]interface{}{"code": 403, "msg": "没有标记片段"})
+	if len(body.Segs) == 0 && len(body.Ranges) == 0 {
+		writeJSON(w, http.StatusOK, map[string]interface{}{"code": 403, "msg": "没有标记片段或段内区间"})
 		return
 	}
 	segs := learnSegs(body.Segs)
@@ -118,6 +146,7 @@ func (s *Server) handleLearnSuggest(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgMgr.Snapshot()
 	siteName := ""
 	rawMode := ""
+	existingTemplates := []string{}
 	for _, st := range cfg.Sites {
 		if st.ID != body.SiteID {
 			continue
@@ -126,6 +155,9 @@ func (s *Server) handleLearnSuggest(w http.ResponseWriter, r *http.Request) {
 		rawMode = strings.ToLower(strings.TrimSpace(st.DetectMode))
 		exist = st.AdsFPList()
 		keeps = st.KeepFPList()
+		for _, t := range st.AdTemplates {
+			existingTemplates = append(existingTemplates, t.ID)
+		}
 	}
 
 	tol := cfg.Settings.MatchTolerance
@@ -209,24 +241,38 @@ func (s *Server) handleLearnSuggest(w http.ResponseWriter, r *http.Request) {
 		modeHint = fmt.Sprintf("当前检测方式「%s」为主判据，已有 %d 组时长指纹现作为补充判据参与剔除（此前被完全忽略，这是指纹失效的根因）。", rawMode, len(exist))
 	}
 
+	// 段内标记单独学习成“视觉区间模板”：用于在短 DISCONTINUITY 块中定位同一广告素材，
+	// 不依赖整段时长，也不会把混合段的正片前缀/后缀一起当广告。
+	templates := []core.AdTemplate{}
+	templateFailures := []string{}
+	if len(body.Ranges) > 0 {
+		p := s.parser_()
+		templates, templateFailures = core.BuildTemplatesFromRanges(p.Client, p.UA, learnRanges(body.Ranges), p.Timeout)
+	}
+
 	writeJSON(w, http.StatusOK, map[string]interface{}{"code": 200, "data": map[string]interface{}{
-		"site_id":     body.SiteID,
-		"site_name":   siteName,
-		"stats":       stats,
-		"spans":       spans,
-		"new_fps":     add,
-		"dup_fps":     dup,
-		"exist_fps":   len(exist),
-		"exist_list":  exist,
-		"remove_fps":  remove,
-		"keep_fps":    keepAdd,
-		"keep_exist":  keeps,
-		"low_distinct": lowDistinct,
-		"tolerance":   tol,
-		"detect_mode": siteDetectMode(cfg, body.SiteID),
-		"mode_raw":    rawMode,
-		"structural":  structural,
-		"mode_hint":   modeHint,
+		"site_id":            body.SiteID,
+		"site_name":          siteName,
+		"stats":              stats,
+		"spans":              spans,
+		"new_fps":            add,
+		"dup_fps":            dup,
+		"exist_fps":          len(exist),
+		"exist_list":         exist,
+		"remove_fps":         remove,
+		"keep_fps":           keepAdd,
+		"keep_exist":         keeps,
+		"low_distinct":       lowDistinct,
+		"tolerance":          tol,
+		"detect_mode":        siteDetectMode(cfg, body.SiteID),
+		"mode_raw":           rawMode,
+		"structural":         structural,
+		"mode_hint":          modeHint,
+		"ranges":             body.Ranges,
+		"templates":          templates,
+		"template_failures":  templateFailures,
+		"template_count":     len(templates),
+		"existing_templates": existingTemplates,
 	}})
 }
 
@@ -303,9 +349,10 @@ func (s *Server) handleLearnApply(w http.ResponseWriter, r *http.Request) {
 		Hashes       [][]core.HashSeg `json:"hashes"`
 		Note         string           `json:"note"`
 		// 联动项：一并更新站点检测方式 / 移除造成误判的指纹 / 写入保护（正片）指纹
-		DetectMode         string      `json:"detect_mode"`
-		RemoveFingerprints [][]float64 `json:"remove_fingerprints"`
-		KeepFingerprints   [][]float64 `json:"keep_fingerprints"`
+		DetectMode         string            `json:"detect_mode"`
+		RemoveFingerprints [][]float64       `json:"remove_fingerprints"`
+		KeepFingerprints   [][]float64       `json:"keep_fingerprints"`
+		Templates          []core.AdTemplate `json:"templates"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	if body.SiteID == "" {
@@ -314,9 +361,15 @@ func (s *Server) handleLearnApply(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(body.Fingerprints) == 0 && len(body.Hashes) == 0 &&
 		len(body.RemoveFingerprints) == 0 && len(body.KeepFingerprints) == 0 &&
-		strings.TrimSpace(body.DetectMode) == "" {
+		len(body.Templates) == 0 && strings.TrimSpace(body.DetectMode) == "" {
 		writeJSON(w, http.StatusOK, map[string]interface{}{"code": 403, "msg": "没有可写入的内容"})
 		return
+	}
+	for _, tpl := range body.Templates {
+		if !validAdTemplate(tpl) {
+			writeJSON(w, http.StatusOK, map[string]interface{}{"code": 403, "msg": "段内模板数据无效"})
+			return
+		}
 	}
 
 	// 写前备份，写错可回滚
@@ -326,7 +379,7 @@ func (s *Server) handleLearnApply(w http.ResponseWriter, r *http.Request) {
 		_ = os.WriteFile(bak, b, 0644)
 	}
 
-	addedFP, addedHash, removedFP, addedKeep := 0, 0, 0, 0
+	addedFP, addedHash, removedFP, addedKeep, addedTpl := 0, 0, 0, 0, 0
 	newMode := strings.ToLower(strings.TrimSpace(body.DetectMode))
 	modeChanged := false
 	err := s.cfgMgr.Update(func(f *config.File) error {
@@ -400,7 +453,21 @@ func (s *Server) handleLearnApply(w http.ResponseWriter, r *http.Request) {
 				addedHash++
 			}
 
-			if addedFP > 0 || addedHash > 0 || removedFP > 0 || addedKeep > 0 || modeChanged {
+			// 5) 写入段内视觉模板：按 ID 去重，不修改整段时长指纹语义。
+			seenTpl := map[string]bool{}
+			for _, old := range st.AdTemplates {
+				seenTpl[old.ID] = true
+			}
+			for _, tpl := range body.Templates {
+				if tpl.ID == "" || seenTpl[tpl.ID] {
+					continue
+				}
+				st.AdTemplates = append(st.AdTemplates, tpl)
+				seenTpl[tpl.ID] = true
+				addedTpl++
+			}
+
+			if addedFP > 0 || addedHash > 0 || removedFP > 0 || addedKeep > 0 || addedTpl > 0 || modeChanged {
 				st.Remark = trimRemark(st.Remark)
 				if body.Note != "" {
 					st.Remark = joinRemark(st.Remark, "标记学习:"+body.Note)
@@ -414,16 +481,16 @@ func (s *Server) handleLearnApply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]interface{}{"code": 403, "msg": err.Error()})
 		return
 	}
-	if addedFP == 0 && addedHash == 0 && removedFP == 0 && addedKeep == 0 && !modeChanged {
+	if addedFP == 0 && addedHash == 0 && removedFP == 0 && addedKeep == 0 && addedTpl == 0 && !modeChanged {
 		writeJSON(w, http.StatusOK, map[string]interface{}{"code": 200, "msg": "规则中已存在相同指纹，无需重复写入"})
 		return
 	}
 
 	s.reload() // 重建解析器，使新规则立即生效
-	s.logger.Write("INFO", "admin", fmt.Sprintf("标记学习写入规则 %s：指纹+%d/-%d 保护%d 哈希%d 检测方式=%s",
-		body.SiteID, addedFP, removedFP, addedKeep, addedHash, newMode))
+	s.logger.Write("INFO", "admin", fmt.Sprintf("标记学习写入规则 %s：指纹+%d/-%d 保护%d 哈希%d 段内模板+%d 检测方式=%s",
+		body.SiteID, addedFP, removedFP, addedKeep, addedHash, addedTpl, newMode))
 
-	msg := fmt.Sprintf("已写入：指纹 +%d/-%d 组、保护指纹 %d 组、哈希 %d 组", addedFP, removedFP, addedKeep, addedHash)
+	msg := fmt.Sprintf("已写入：指纹 +%d/-%d 组、保护指纹 %d 组、哈希 %d 组、段内模板 %d 个", addedFP, removedFP, addedKeep, addedHash, addedTpl)
 	if modeChanged {
 		msg += "，检测方式已切换为 " + newMode
 	}
@@ -431,7 +498,7 @@ func (s *Server) handleLearnApply(w http.ResponseWriter, r *http.Request) {
 		"msg": msg + fmt.Sprintf("（规则已备份至 %s）", filepath.Base(bak)),
 		"data": map[string]interface{}{
 			"fingerprints": addedFP, "removed": removedFP, "keeps": addedKeep,
-			"hashes": addedHash, "detect_mode": newMode, "backup": bak,
+			"hashes": addedHash, "templates": addedTpl, "detect_mode": newMode, "backup": bak,
 		}})
 }
 
@@ -450,4 +517,53 @@ func joinRemark(old, add string) string {
 		return add
 	}
 	return old + "；" + add
+}
+
+func validateMarkRanges(rs []store.MarkRange, totalSegs int) string {
+	byIdx := map[int][]store.MarkRange{}
+	for _, r := range rs {
+		if r.Index <= 0 || (totalSegs > 0 && r.Index > totalSegs) {
+			return fmt.Sprintf("段内区间段号 %d 超出范围", r.Index)
+		}
+		if r.Kind != store.MarkAd && r.Kind != store.MarkKeep && r.Kind != store.MarkSuspect {
+			return fmt.Sprintf("段内区间类型无效: %s", r.Kind)
+		}
+		if math.IsNaN(r.Start) || math.IsNaN(r.End) || math.IsInf(r.Start, 0) || math.IsInf(r.End, 0) ||
+			r.Start < 0 || r.End <= r.Start {
+			return fmt.Sprintf("第 %d 段的区间起止无效", r.Index)
+		}
+		if r.Dur > 0 && r.End > r.Dur+0.05 {
+			return fmt.Sprintf("第 %d 段的区间超过片段时长 %.3fs", r.Index, r.Dur)
+		}
+		if strings.TrimSpace(r.URL) == "" {
+			return fmt.Sprintf("第 %d 段的区间缺少地址", r.Index)
+		}
+		byIdx[r.Index] = append(byIdx[r.Index], r)
+	}
+	for idx, list := range byIdx {
+		// 同一段允许多个不重叠区间，但重叠区间无法决定保留/删除优先级。
+		for i := 1; i < len(list); i++ {
+			for j := 0; j < i; j++ {
+				a, b := list[i], list[j]
+				if a.Start < b.End-0.001 && b.Start < a.End-0.001 {
+					return fmt.Sprintf("第 %d 段的段内区间互相重叠", idx)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func validAdTemplate(t core.AdTemplate) bool {
+	if strings.TrimSpace(t.ID) == "" || t.Width <= 0 || t.Height <= 0 ||
+		t.FrameCount <= 0 || t.Duration <= 0 || len(t.Samples) == 0 {
+		return false
+	}
+	n := t.Width * t.Height
+	for _, s := range t.Samples {
+		if len(s.Thumb) != n || s.Time < 0 || s.Time > t.Duration+0.05 {
+			return false
+		}
+	}
+	return true
 }

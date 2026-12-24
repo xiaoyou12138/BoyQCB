@@ -34,19 +34,33 @@ type MarkSeg struct {
 	Note  string  `json:"note,omitempty"`
 }
 
+// MarkRange 段内时间区间标记。Start/End 为相对该段第一帧视频的秒数，半开区间 [Start,End)。
+// 与整段 MarkSeg 并存：整段“漏判/误判”仍用于旧指纹学习，精确裁剪使用段内区间和模板。
+type MarkRange struct {
+	Index int     `json:"index"`
+	Dur   float64 `json:"dur,omitempty"`
+	Start float64 `json:"start"`
+	End   float64 `json:"end"`
+	URL   string  `json:"url"`
+	Kind  string  `json:"kind"`
+	WasAd bool    `json:"was_ad"`
+	Note  string  `json:"note,omitempty"`
+}
+
 // MarkRecord 一条影片的标记记录
 type MarkRecord struct {
-	Key       string    `json:"key"`
-	SiteID    string    `json:"site_id"`
-	SiteName  string    `json:"site_name"`
-	URL       string    `json:"url"`
-	SubURL    string    `json:"sub_url,omitempty"`
-	TotalSegs int       `json:"total_segs"`
-	Hits      [][2]int  `json:"hits,omitempty"` // 系统判定的广告区间
-	Segs      []MarkSeg `json:"segs"`
-	Note      string    `json:"note,omitempty"`
-	CreatedAt string    `json:"created_at"`
-	UpdatedAt string    `json:"updated_at"`
+	Key       string      `json:"key"`
+	SiteID    string      `json:"site_id"`
+	SiteName  string      `json:"site_name"`
+	URL       string      `json:"url"`
+	SubURL    string      `json:"sub_url,omitempty"`
+	TotalSegs int         `json:"total_segs"`
+	Hits      [][2]int    `json:"hits,omitempty"` // 系统判定的广告区间
+	Segs      []MarkSeg   `json:"segs"`
+	Ranges    []MarkRange `json:"ranges,omitempty"` // 段内区间标记
+	Note      string      `json:"note,omitempty"`
+	CreatedAt string      `json:"created_at"`
+	UpdatedAt string      `json:"updated_at"`
 }
 
 type marksFile struct {
@@ -98,6 +112,12 @@ func (m *Marks) Save(rec *MarkRecord) {
 		rec.CreatedAt = now
 	}
 	sort.Slice(rec.Segs, func(i, j int) bool { return rec.Segs[i].Index < rec.Segs[j].Index })
+	sort.Slice(rec.Ranges, func(i, j int) bool {
+		if rec.Ranges[i].Index != rec.Ranges[j].Index {
+			return rec.Ranges[i].Index < rec.Ranges[j].Index
+		}
+		return rec.Ranges[i].Start < rec.Ranges[j].Start
+	})
 	m.data.Records[rec.Key] = rec
 	m.saveLocked()
 }
@@ -112,6 +132,7 @@ func (m *Marks) Get(key string) *MarkRecord {
 	}
 	cp := *r
 	cp.Segs = append([]MarkSeg(nil), r.Segs...)
+	cp.Ranges = append([]MarkRange(nil), r.Ranges...)
 	return &cp
 }
 
@@ -129,6 +150,7 @@ func (m *Marks) List(siteID string) []*MarkRecord {
 		}
 		cp := *r
 		cp.Segs = append([]MarkSeg(nil), r.Segs...)
+		cp.Ranges = append([]MarkRange(nil), r.Ranges...)
 		out = append(out, &cp)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt > out[j].UpdatedAt })

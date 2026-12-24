@@ -276,12 +276,16 @@ func (p *Parser) SiteByID(siteID, link string) *Site {
 }
 
 type parseOutcome struct {
-	pl         *Playlist
-	segs       []Segment
-	lines      []string
-	hits       [][2]int
-	cleanText  string
-	adsRemoved int
+	pl            *Playlist
+	segs          []Segment
+	lines         []string
+	hits          [][2]int
+	trims         map[int]SegmentTrim
+	rangeHits     []SegmentRange
+	templateIDs   []string
+	templateDrops []int
+	cleanText     string
+	adsRemoved    int
 }
 
 // parse 执行核心解析（不写缓存）
@@ -300,8 +304,67 @@ func (p *Parser) parse(link string, site *Site) (*parseOutcome, error) {
 	// 时长指纹与内容哈希作为补充判据参与合并；纯指纹/哈希模式沿用原有主流程。
 	hits := p.detectAds(segs, site, pl.Base)
 
-	cleanText, adsRemoved := BuildClean(lines, segs, hits, pl.Base)
-	return &parseOutcome{pl: pl, segs: segs, lines: lines, hits: hits, cleanText: cleanText, adsRemoved: adsRemoved}, nil
+	// 段内模板：先定位到精确的广告区间，再与整段检测结果合并。
+	// 模板命中过的块优先采用段内结果，旧的整段粗命中（常见于按 13.1s 整段学习）
+	// 会被丢弃，避免把同一段内的正片前缀/后缀一起删掉。
+	trims := map[int]SegmentTrim{}
+	var rangeHits []SegmentRange
+	var templateIDs []string
+	var templateDrops []int
+	if rr := p.detectRangeAds(segs, site, pl.Base); rr != nil {
+		trims = rr.Trims
+		if trims == nil {
+			trims = map[int]SegmentTrim{}
+		}
+		rangeHits = rr.RangeHits
+		templateIDs = rr.TemplateIDs
+		templateDrops = append(templateDrops, rr.Drops...)
+		templateDrops = append(templateDrops, rr.FallbackDrops...)
+		templateDrops = uniqueInts(templateDrops)
+		if len(rr.BlockSegments) > 0 || len(templateDrops) > 0 {
+			affected := map[int]bool{}
+			for _, idx := range rr.BlockSegments {
+				affected[idx] = true
+			}
+			for _, idx := range templateDrops {
+				affected[idx] = true
+			}
+			keptHits := make([][2]int, 0, len(hits))
+			for _, h := range hits {
+				overlap := false
+				for idx := h[0]; idx <= h[1]; idx++ {
+					if affected[idx] {
+						overlap = true
+						break
+					}
+				}
+				if !overlap {
+					keptHits = append(keptHits, h)
+				}
+			}
+			hits = keptHits
+		}
+		for _, idx := range templateDrops {
+			// 已在模板里得到精确区间的段不能再被整段删除。
+			if _, ok := trims[idx]; ok {
+				continue
+			}
+			hits = append(hits, [2]int{idx, idx})
+		}
+		hits = MergeHits(hits)
+		sort.Slice(rangeHits, func(i, j int) bool {
+			if rangeHits[i].Index != rangeHits[j].Index {
+				return rangeHits[i].Index < rangeHits[j].Index
+			}
+			return rangeHits[i].Start < rangeHits[j].Start
+		})
+	}
+
+	cleanText, adsRemoved := RenderCleanM3U8(lines, segs, hits, trims, pl.Base, "")
+	return &parseOutcome{
+		pl: pl, segs: segs, lines: lines, hits: hits, trims: trims, rangeHits: rangeHits,
+		templateIDs: templateIDs, templateDrops: templateDrops, cleanText: cleanText, adsRemoved: adsRemoved,
+	}, nil
 }
 
 // 结构型检测方式：这些模式原先只跑结构判据，站点配置的时长指纹被完全忽略，
@@ -570,9 +633,28 @@ func (p *Parser) Clean(link, cacheBase string) (*Res, *ParseDetail) {
 		return &Res{Code: 404, Msg: "非本站资源"}, nil
 	}
 
-	key := CacheKey(link)
+	key := CacheKeyForSite(link, site)
 	subdir := site.CacheSubdir
 	cacheURL := p.Cache.URL(subdir, key, cacheBase)
+
+	// 写入净化列表：段内裁剪的 TS 由 /api/clean/ts 按需生成并缓存。
+	// 计划 sidecar 必须先于 m3u8 落盘，否则客户端可能拿到没有裁剪规则的列表。
+	writeOutcome := func(oc *parseOutcome) error {
+		if len(oc.trims) > 0 {
+			keyBase := strings.TrimSuffix(key, ".m3u8")
+			rootBase := strings.TrimSuffix(cacheBase, "/cache")
+			prefix := rootBase + "/api/clean/ts?sub=" + url.QueryEscape(subdir) + "&k=" + url.QueryEscape(keyBase) + "&i="
+			oc.cleanText, _ = RenderCleanM3U8(oc.lines, oc.segs, oc.hits, oc.trims, oc.pl.Base, prefix)
+			plan := &CleanPlan{
+				Version: RangeCleanVersion, SiteID: site.ID, Link: link, SubURL: oc.pl.URL, CacheSubdir: subdir,
+				Trims: oc.trims, Drops: oc.templateDrops, RangeHits: oc.rangeHits, TemplateIDs: oc.templateIDs,
+			}
+			if err := p.Cache.WriteCleanPlan(subdir, key, plan); err != nil {
+				return fmt.Errorf("写入段内裁剪计划失败")
+			}
+		}
+		return p.Cache.Write(subdir, key, oc.cleanText)
+	}
 
 	// 直链播放（parse_type=direct）：解析并检测广告，但命中 0 段广告时直接回源站地址，
 	// 不读不写本地缓存——没有插播广告的片源无需再造一份净化副本
@@ -581,7 +663,7 @@ func (p *Parser) Clean(link, cacheBase string) (*Res, *ParseDetail) {
 		if err != nil {
 			return &Res{Code: 404, Msg: err.Error()}, nil
 		}
-		if oc.adsRemoved == 0 {
+		if oc.adsRemoved == 0 && len(oc.trims) == 0 {
 			src := strings.TrimSpace(oc.pl.URL)
 			if src == "" {
 				src = link
@@ -592,7 +674,9 @@ func (p *Parser) Clean(link, cacheBase string) (*Res, *ParseDetail) {
 					SubURL: oc.pl.URL, BaseURL: oc.pl.Base}
 		}
 		// 有广告：与常规流程一致，落净化缓存后返回本地地址
-		_ = p.Cache.Write(subdir, key, oc.cleanText)
+		if err := writeOutcome(oc); err != nil {
+			return &Res{Code: 500, Msg: err.Error()}, nil
+		}
 		return &Res{Code: 200, Msg: "解析成功", Origin: SiteOrigin(site), Link: link, URL: cacheURL, Time: resTime(start)},
 			&ParseDetail{Site: site, Hits: oc.hits, CleanText: oc.cleanText,
 				TotalSegs: len(oc.segs), KeptSegs: len(oc.segs) - oc.adsRemoved, AdsSegs: oc.adsRemoved,
@@ -611,7 +695,9 @@ func (p *Parser) Clean(link, cacheBase string) (*Res, *ParseDetail) {
 	}
 
 	// 原子落盘缓存
-	_ = p.Cache.Write(subdir, key, oc.cleanText)
+	if err := writeOutcome(oc); err != nil {
+		return &Res{Code: 500, Msg: err.Error()}, nil
+	}
 
 	return &Res{Code: 200, Msg: "解析成功", Origin: SiteOrigin(site), Link: link, URL: cacheURL, Time: resTime(start)},
 		&ParseDetail{Site: site, Hits: oc.hits, CleanText: oc.cleanText,
@@ -621,25 +707,28 @@ func (p *Parser) Clean(link, cacheBase string) (*Res, *ParseDetail) {
 
 // PreviewResult M3U8 测试页返回结构
 type PreviewResult struct {
-	SiteName   string        `json:"site_name"`
-	SiteID     string        `json:"site_id"`
-	OriginText string        `json:"origin_text"`
-	CleanText  string        `json:"clean_text"`
-	TotalSegs  int           `json:"total_segs"`
-	AdsSegs    int           `json:"ads_segs"`
-	KeptSegs   int           `json:"kept_segs"`
-	Hits       [][2]int      `json:"hits"`     // 广告区间，1-based 段号闭区间
-	Segments   []SegmentView `json:"segments"` // 片段明细（含补全后的绝对地址）
-	SubURL     string        `json:"sub_url"`
-	BaseURL    string        `json:"base_url"`
-	ElapsedMs  int64         `json:"elapsed_ms"`
-	CleanedAt  string        `json:"cleaned_at"`
-	Proxy      string        `json:"proxy"`      // 本次解析出网实际使用的代理（站点级/代理池），直连为空
-	Direct     bool          `json:"direct"`     // 站点是否为直链播放（parse_type=direct）
-	DirectURL  string        `json:"direct_url"` // 直链站点且未检测到广告时对外输出的源站地址（否则为空）
-	Token      string        `json:"token"`      // 播放预览凭证（web 层生成）
-	Ok         bool          `json:"ok"`
-	Msg        string        `json:"msg"`
+	SiteName    string         `json:"site_name"`
+	SiteID      string         `json:"site_id"`
+	OriginText  string         `json:"origin_text"`
+	CleanText   string         `json:"clean_text"`
+	TotalSegs   int            `json:"total_segs"`
+	AdsSegs     int            `json:"ads_segs"`
+	KeptSegs    int            `json:"kept_segs"`
+	TrimmedSegs int            `json:"trimmed_segs,omitempty"` // 段内裁剪保留（不是整段删除）的段数
+	Hits        [][2]int       `json:"hits"`                   // 广告区间，1-based 段号闭区间
+	AdRanges    []SegmentRange `json:"ad_ranges,omitempty"`    // 模板给出的精确段内广告区间
+	Segments    []SegmentView  `json:"segments"`               // 片段明细（含补全后的绝对地址）
+	SubURL      string         `json:"sub_url"`
+	BaseURL     string         `json:"base_url"`
+	ElapsedMs   int64          `json:"elapsed_ms"`
+	CleanedAt   string         `json:"cleaned_at"`
+	Proxy       string         `json:"proxy"`      // 本次解析出网实际使用的代理（站点级/代理池），直连为空
+	Direct      bool           `json:"direct"`     // 站点是否为直链播放（parse_type=direct）
+	DirectURL   string         `json:"direct_url"` // 直链站点且未检测到广告时对外输出的源站地址（否则为空）
+	Token       string         `json:"token"`      // 播放预览凭证（web 层生成）
+	Ok          bool           `json:"ok"`
+	Msg         string         `json:"msg"`
+	Plan        *CleanPlan     `json:"-"` // 仅服务端预览播放使用，不把裁剪计划暴露给客户端
 }
 
 // Preview 供后台 M3U8 测试页使用：不查询/不写缓存，直接解析对比
@@ -673,15 +762,21 @@ func (p *Parser) Preview(link, siteID string) *PreviewResult {
 	res.TotalSegs = len(oc.segs)
 	res.AdsSegs = oc.adsRemoved
 	res.KeptSegs = len(oc.segs) - oc.adsRemoved
+	res.TrimmedSegs = len(oc.trims)
 	res.Hits = oc.hits
-	res.Segments = buildSegmentViews(oc.segs, oc.hits, oc.pl.Base)
+	res.AdRanges = oc.rangeHits
+	res.Plan = &CleanPlan{
+		Version: RangeCleanVersion, SiteID: site.ID, Link: link, SubURL: oc.pl.URL, CacheSubdir: site.CacheSubdir,
+		Trims: oc.trims, Drops: oc.templateDrops, RangeHits: oc.rangeHits, TemplateIDs: oc.templateIDs,
+	}
+	res.Segments = buildSegmentViews(oc.segs, oc.hits, oc.pl.Base, oc.rangeHits, oc.trims)
 	res.SubURL = oc.pl.URL
 	res.BaseURL = oc.pl.Base
 	res.ElapsedMs = time.Since(start).Milliseconds()
 	res.CleanedAt = TimeTok(time.Now())
 	res.Proxy = p.LastProxy(link)
 	res.Direct = site.IsDirect()
-	if res.Direct && res.AdsSegs == 0 {
+	if res.Direct && res.AdsSegs == 0 && res.TrimmedSegs == 0 {
 		res.DirectURL = oc.pl.URL
 	}
 	res.Ok = true
@@ -689,12 +784,16 @@ func (p *Parser) Preview(link, siteID string) *PreviewResult {
 }
 
 // buildSegmentViews 生成片段明细：相对地址补全为可直链访问的绝对地址，并标注广告命中与起始时间
-func buildSegmentViews(segs []Segment, hits [][2]int, base string) []SegmentView {
+func buildSegmentViews(segs []Segment, hits [][2]int, base string, rangeHits []SegmentRange, trims map[int]SegmentTrim) []SegmentView {
 	adMap := make(map[int]bool, len(hits)*2)
 	for _, h := range hits {
 		for i := h[0]; i <= h[1]; i++ {
 			adMap[i] = true
 		}
+	}
+	rangeMap := map[int][]TimeRange{}
+	for _, r := range rangeHits {
+		rangeMap[r.Index] = append(rangeMap[r.Index], TimeRange{Start: r.Start, End: r.End})
 	}
 	out := make([]SegmentView, 0, len(segs))
 	start := 0.0
@@ -703,13 +802,16 @@ func buildSegmentViews(segs []Segment, hits [][2]int, base string) []SegmentView
 		if !httpRe.MatchString(strings.TrimSpace(u)) {
 			u = AbsFromDir(base, strings.TrimSpace(u))
 		}
+		_, trimmed := trims[sg.Idx]
 		out = append(out, SegmentView{
-			Index: sg.Idx,
-			Dur:   sg.Dur,
-			URI:   sg.Name,
-			URL:   u,
-			Ad:    adMap[sg.Idx],
-			Start: start,
+			Index:    sg.Idx,
+			Dur:      sg.Dur,
+			URI:      sg.Name,
+			URL:      u,
+			Ad:       adMap[sg.Idx],
+			Start:    start,
+			AdRanges: rangeMap[sg.Idx],
+			Trimmed:  trimmed,
 		})
 		start += sg.Dur
 	}

@@ -2528,6 +2528,8 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
   let originAbs = true;     // 原始文本是否展示补全后的绝对地址
   let segMarks = {};        // 人工标记：段号 -> {index, dur, url, kind, wasAd}
                             // kind: ad=用户判为广告(漏判) / keep=用户判为正片(误判) / suspect=疑似
+  let segRanges = [];       // 段内时间区间标记：{index,dur,start,end,url,kind,was_ad}
+                            // start/end 为相对该段第一帧视频的秒数 [start,end)
   let markSaveTimer = null; // 标记自动保存防抖
   let learnCache = null;    // 最近一次学习建议结果（供写入时复用）
   let currentTestUrl = '';  // 当前解析的 m3u8 地址（标记按它归档）
@@ -2606,7 +2608,7 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
         return;
       }
       hitCursor = -1; segFilter = 'all'; segKw = ''; segShown = 200; originAbs = true; hlsMode = 'clean';
-      segMarks = {}; learnCache = null; currentTestUrl = url;
+      segMarks = {}; segRanges = []; learnCache = null; currentTestUrl = url;
       renderTestResult(r.data);
     });
     // 规则学习弹窗：遮罩/关闭按钮/Esc 关闭（只绑一次）
@@ -2658,6 +2660,7 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
     testData = d;
     const box = $('#testResult');
     const hits = d.hits || [];
+    const hasRangeAds = (d.ad_ranges || []).length > 0 || (d.trimmed_segs || 0) > 0;
     const hitBtns = hits.map((h, i) =>
       `<button class="hit-btn" data-i="${i}" title="段 ${hitLabel(h)}">${hitLabel(h)}<em>${h[1] - h[0] + 1}段</em></button>`).join('');
     const cleanTxt = '# 广告过滤完成 @ ' + d.cleaned_at + '\n' + (d.clean_text || '');
@@ -2666,6 +2669,7 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
       <div class="test-stats">
         <div class="ts total"><span>总片段</span><b>${d.total_segs}</b></div>
         <div class="ts ads"><span>过滤广告段</span><b>${d.ads_segs}</b></div>
+        ${d.trimmed_segs ? `<div class="ts ads"><span>段内裁剪</span><b>${d.trimmed_segs}</b></div>` : ''}
         <div class="ts kept"><span>保留段</span><b>${d.kept_segs}</b></div>
         <div class="ts elapsed"><span>耗时</span><b>${fmtElapsed(d.elapsed_ms)}</b></div>
         ${d.site_name ? '<span class="badge on">' + esc(d.site_name) + '</span>' : ''}
@@ -2691,7 +2695,9 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
           <label class="mini-check" title="定位到命中区域时同时播放该段广告，便于确认是否误判">
             <input type="checkbox" id="hitPlay"> 定位并播放
           </label>
-        ` : '<span style="color:var(--success);font-size:13px;">未识别到广告</span>'}
+        ` : (hasRangeAds
+          ? '<span class="hit-label">段内广告</span><span style="color:var(--text-2);font-size:13px;">已定位 ' + ((d.ad_ranges || []).length || d.trimmed_segs) + ' 个段内区间；净化播放只裁掉这些区间，保留同段正片</span>'
+          : '<span style="color:var(--success);font-size:13px;">未识别到广告</span>')}
       </div>
 
       <div class="player-box">
@@ -2738,7 +2744,7 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
               </span>
             </div>
             <div class="seg-marktools">
-              <span class="mk-label">区间标记</span>
+              <span class="mk-label">整段标记</span>
               <input type="text" id="mkFrom" class="mk-input" placeholder="起">
               <span class="mk-sep">-</span>
               <input type="text" id="mkTo" class="mk-input" placeholder="止">
@@ -2750,6 +2756,24 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
               <button class="btn btn-ghost btn-sm" id="mkApplyRange">应用</button>
               <button class="btn btn-ghost btn-sm" id="mkClearRange">取消标记</button>
             </div>
+            <div class="seg-marktools">
+              <span class="mk-label" title="start/end 为相对该段第一帧视频的秒数，首帧为 0，不含终点">段内时间区间</span>
+              <input type="text" id="mkrIdx" class="mk-input" placeholder="段号" title="段号（1-based，与原列表一致）">
+              <input type="text" id="mkrStart" class="mk-input" placeholder="起秒">
+              <span class="mk-sep">-</span>
+              <input type="text" id="mkrEnd" class="mk-input" placeholder="止秒">
+              <select id="mkrKind" class="mk-select">
+                <option value="ad">广告（漏判）</option>
+                <option value="keep">正片（误判）</option>
+                <option value="suspect">疑似</option>
+              </select>
+              <button class="btn btn-ghost btn-sm" id="mkrAdd">添加</button>
+              <button class="btn btn-ghost btn-sm" id="mkrDel">删除该段区间</button>
+              <button class="btn btn-ghost btn-sm" id="mkrCuts" title="用 ffmpeg 检测该段画面切点，列出候选起止秒">列出切点</button>
+              <button class="btn btn-ghost btn-sm" id="mkrLookStart" title="按“起秒”定位原始画面并暂停">看起点</button>
+              <button class="btn btn-ghost btn-sm" id="mkrLookEnd" title="按“止秒”定位原始画面并暂停">看终点</button>
+            </div>
+            <div id="mkrCutBox" class="mk-cuts" style="display:none;"></div>
             <div class="mark-bar" id="markBar"></div>
             <div class="seg-kw"><input type="text" id="segKw" placeholder="按段号/地址筛选"></div>
             <div class="seg-scroll">
@@ -2808,6 +2832,40 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
       if (!idxs.length) { toast('请填写有效段号区间', 'err'); return; }
       toast('已取消 ' + setMarks(idxs, '') + ' 段标记', 'ok');
     });
+    const mra = box.querySelector('#mkrAdd');
+    if (mra) mra.addEventListener('click', () => {
+      const idx = parseInt((box.querySelector('#mkrIdx') || {}).value || '', 10);
+      const st = parseFloat((box.querySelector('#mkrStart') || {}).value || '');
+      const en = parseFloat((box.querySelector('#mkrEnd') || {}).value || '');
+      const kind = (box.querySelector('#mkrKind') || {}).value || 'ad';
+      const err = addSegRange(idx, st, en, kind);
+      if (err) { toast(err, 'err'); return; }
+      toast('已添加段内区间：第 ' + idx + ' 段 ' + st + '–' + en + ' 秒（' + markLabel(kind) + '）', 'ok');
+      if (segMarks[idx] && kind === 'ad') {
+        if (confirm('第 ' + idx + ' 段还有整段广告标记，整段标记会删掉整段（含正片）。是否同时撤掉整段标记，只保留刚添加的段内区间？')) {
+          setMarks([idx], '');
+          toast('已撤掉第 ' + idx + ' 段的整段广告标记，保留段内区间', 'ok');
+        } else {
+          toast('注意：第 ' + idx + ' 段仍有整段标记，可能整段删除', 'err');
+        }
+      }
+    });
+    const mrd = box.querySelector('#mkrDel');
+    if (mrd) mrd.addEventListener('click', () => {
+      const idx = parseInt((box.querySelector('#mkrIdx') || {}).value || '', 10);
+      if (!idx) { toast('请填写段号', 'err'); return; }
+      const before = segRanges.length;
+      segRanges = segRanges.filter(r => r.index !== idx);
+      if (segRanges.length === before) { toast('该段没有段内区间标记', 'err'); return; }
+      renderSegRows(); renderMarkBar(); saveMarks();
+      toast('已删除第 ' + idx + ' 段的段内区间标记', 'ok');
+    });
+    const mrc = box.querySelector('#mkrCuts');
+    if (mrc) mrc.addEventListener('click', loadCutCandidates);
+    const mls = box.querySelector('#mkrLookStart');
+    if (mls) mls.addEventListener('click', () => previewRawAt('start'));
+    const mle = box.querySelector('#mkrLookEnd');
+    if (mle) mle.addEventListener('click', () => previewRawAt('end'));
 
     const hits = d.hits || [];
     $$('.hit-btn').forEach(b => b.addEventListener('click', () => gotoHit(parseInt(b.dataset.i, 10))));
@@ -2850,9 +2908,11 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
   function filteredSegs() {
     const segs = (testData.segments || []);
     return segs.filter(s => {
-      if (segFilter === 'ad' && !s.ad) return false;
-      if (segFilter === 'keep' && s.ad) return false;
-      if (segFilter === 'marked' && !segMarks[s.index]) return false;
+      const hr = segRanges.some(r => r.index === s.index);
+      const hasRangeAd = (s.ad_ranges || []).length > 0 || segRanges.some(r => r.index === s.index && r.kind === 'ad');
+      if (segFilter === 'ad' && !s.ad && !hasRangeAd) return false;
+      if (segFilter === 'keep' && (s.ad || hasRangeAd)) return false;
+      if (segFilter === 'marked' && !segMarks[s.index] && !hr) return false;
       if (segKw) {
         const hay = (String(s.index) + ' ' + s.url + ' ' + s.uri).toLowerCase();
         if (hay.indexOf(segKw) < 0) return false;
@@ -2869,23 +2929,42 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
     body.innerHTML = list.map(s => {
       const mk = segMarks[s.index];
       const mkCls = mk ? ' mk-' + mk.kind : '';
+      const urgs = segRanges.filter(r => r.index === s.index).sort((a, b) => a.start - b.start);
+      const argc = s.ad_ranges || [];
+      const rangeAd = argc.length > 0 || urgs.some(r => r.kind === 'ad');
+      let typeHtml = s.ad ? '<span class="seg-tag ad">整段广告</span>' : '<span class="seg-tag ok">正片</span>';
+      if (!s.ad && rangeAd) {
+        const txt = argc.length ? ' ' + argc.map(r => r.start.toFixed(2) + '–' + r.end.toFixed(2)).join(', ') : '';
+        typeHtml = '<span class="seg-tag ad" title="段内广告不算整段删除，净化播放会裁掉这段区间">段内广告' + esc(txt) + '</span>';
+      }
+      const rgsHtml = urgs.map(r => `<div><span class="mk-span ${r.kind}" title="人工段内区间（秒，首帧=0）">${r.start.toFixed(2)}–${r.end.toFixed(2)} ${markLabel(r.kind)}</span></div>`).join('');
       return `
       <tr id="segr-${s.index}" class="${s.ad ? 'is-ad' : ''}${mkCls}">
         <td class="c-thumb">${thumbCellHtml(s)}</td>
         <td class="c-idx">${s.index}</td>
         <td class="c-dur">${s.dur.toFixed(3)}</td>
-        <td class="c-type">${s.ad ? '<span class="seg-tag ad">广告</span>' : '<span class="seg-tag ok">正片</span>'}</td>
+        <td class="c-type">${typeHtml}</td>
         <td class="c-start">${fmtTime(s.start)}</td>
         <td class="c-uri mono" title="${esc(s.url)}">${esc(shortUrl(s.url))}</td>
-        <td class="c-mark"><button class="mk-btn${mk ? ' on ' + mk.kind : ''}" data-mark="${s.index}" title="标记该片段（人工判定）">${mk ? markLabel(mk.kind) : '标记'}</button></td>
+        <td class="c-mark"><button class="mk-btn${mk ? ' on ' + mk.kind : ''}" data-mark="${s.index}" title="整段标记该片段（人工判定）">${mk ? markLabel(mk.kind) : '标记'}</button>${rgsHtml}</td>
         <td class="c-act">
           <button class="btn btn-ghost btn-xs" data-play="${s.index}">播放</button>
           <button class="btn btn-ghost btn-xs" data-seek="${s.index}">定位</button>
+          <button class="btn btn-ghost btn-xs" data-pickrange="${s.index}" title="把段号和默认时间填到段内区间输入框">填区间</button>
         </td>
       </tr>`; }).join('');
     $$('#segBody button[data-play]').forEach(b => b.addEventListener('click', () => playSeg(parseInt(b.dataset.play, 10))));
     $$('#segBody button[data-seek]').forEach(b => b.addEventListener('click', () => seekSeg(parseInt(b.dataset.seek, 10))));
     $$('#segBody button[data-mark]').forEach(b => b.addEventListener('click', () => openMarkMenu(parseInt(b.dataset.mark, 10), b)));
+    $$('#segBody button[data-pickrange]').forEach(b => b.addEventListener('click', () => {
+      const idx = parseInt(b.dataset.pickrange, 10), sg = segByIdx(idx);
+      if (!sg) return;
+      const i1 = $('#mkrIdx'), s1 = $('#mkrStart'), e1 = $('#mkrEnd');
+      if (i1) i1.value = idx;
+      if (s1) s1.value = '0';
+      if (e1) e1.value = sg.dur.toFixed(3);
+      toast('已填入第 ' + idx + ' 段；请把起止秒改成实际广告边界', 'ok');
+    }));
     bindThumbCells();
 
     const more = $('#segMore');
@@ -2920,6 +2999,99 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
     });
     if (n) { renderSegRows(); renderMarkBar(); saveMarks(); }
     return n;
+  }
+
+  // 添加段内时间区间。[start,end) 为相对该段第一帧视频的秒数。
+  function addSegRange(idx, start, end, kind) {
+    const s = segByIdx(idx);
+    if (!s) return '段号不存在';
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) {
+      return '起止秒无效：要求 0 ≤ 起 < 止';
+    }
+    if (end > s.dur + 0.05) return '止秒超过该段时长 ' + s.dur.toFixed(3) + ' 秒';
+    if (!['ad', 'keep', 'suspect'].includes(kind)) return '标记类型无效';
+    if (segRanges.some(r => r.index === idx && start < r.end - 0.001 && r.start < end - 0.001)) {
+      return '与第 ' + idx + ' 段已有区间重叠';
+    }
+    segRanges.push({
+      index: idx, dur: s.dur, start: Math.round(start * 1000) / 1000,
+      end: Math.round(end * 1000) / 1000, url: s.url, kind: kind, was_ad: !!s.ad
+    });
+    renderSegRows(); renderMarkBar(); saveMarks();
+    return '';
+  }
+
+  // 列出该段画面切点，供起点/终点选择式填写。切点由服务端 ffmpeg 检测，按 token+段号缓存。
+  async function loadCutCandidates() {
+    const idx = parseInt(($('#mkrIdx') || {}).value || '', 10);
+    const boxEl = $('#mkrCutBox');
+    if (!idx || !testData || !testData.token) { toast('请先填段号并完成解析', 'err'); return; }
+    if (!boxEl) return;
+    boxEl.style.display = 'block';
+    boxEl.innerHTML = '<div class="mk-tip">正在分析第 ' + idx + ' 段画面切点（首次需下载/解码该段，约 1–3 秒）…</div>';
+    const r = await api('/api/test/cuts?token=' + encodeURIComponent(testData.token) + '&i=' + idx);
+    if (!r || r.code !== 200) {
+      boxEl.innerHTML = '<div class="mk-tip" style="color:var(--danger)">' + esc((r && r.msg) || '切点分析失败') + '</div>';
+      return;
+    }
+    renderCutCandidates(idx, (r.data && r.data.cuts) || []);
+  }
+
+  function renderCutCandidates(idx, cuts) {
+    const boxEl = $('#mkrCutBox');
+    if (!boxEl) return;
+    const seg = segByIdx(idx);
+    const dur = seg ? seg.dur : (cuts.length ? cuts[cuts.length - 1] : 0);
+    const chip = (role, t) => '<button type="button" class="btn btn-ghost btn-xs mk-cut" data-role="' + role +
+      '" data-t="' + t.toFixed(3) + '" style="margin:2px 3px 2px 0;">' + t.toFixed(3) + '</button>';
+    const span = (a, b) => '<button type="button" class="btn btn-ghost btn-xs mk-cut mk-span-pick" data-start="' +
+      a.toFixed(3) + '" data-end="' + b.toFixed(3) + '" style="margin:2px 3px 2px 0;">' + a.toFixed(3) + '–' + b.toFixed(3) + '</button>';
+    const interior = cuts.filter(t => t > 0.02 && t < dur - 0.02);
+    const spans = [];
+    interior.forEach(c => { spans.push(span(0, c)); spans.push(span(c, dur)); });
+    boxEl.innerHTML =
+      '<div class="mk-tip" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+        '<b>第 ' + idx + ' 段切点</b><span>（秒，首帧=0；点选填入，再用「看起点/看终点」核对画面）</span>' +
+        '<button type="button" class="btn btn-ghost btn-xs" id="mkrCutsClose" style="margin-left:auto;">收起</button>' +
+      '</div>' +
+      (spans.length ? '<div style="margin-top:6px;"><span class="mk-label">快捷区间</span>' + spans.join('') + '</div>' : '') +
+      '<div style="margin-top:6px;"><span class="mk-label">设为起点</span>' + cuts.map(t => chip('start', t)).join('') + '</div>' +
+      '<div style="margin-top:4px;"><span class="mk-label">设为终点</span>' + cuts.map(t => chip('end', t)).join('') + '</div>' +
+      '<div class="mk-tip" style="margin-top:4px;">切点来自该段原始画面；广告↔正片的硬切通常会在列表中，快切/渐变素材可能遗漏。</div>';
+    $('#mkrCutsClose').addEventListener('click', () => { boxEl.style.display = 'none'; });
+    boxEl.querySelectorAll('.mk-cut').forEach(b => b.addEventListener('click', () => {
+      const role = b.dataset.role, t = b.dataset.t;
+      const input = role === 'start' ? $('#mkrStart') : $('#mkrEnd');
+      if (input) input.value = t;
+      boxEl.querySelectorAll('.mk-cut[data-role="' + role + '"]').forEach(x => x.classList.remove('btn-on'));
+      b.classList.add('btn-on');
+    }));
+    boxEl.querySelectorAll('.mk-span-pick').forEach(b => b.addEventListener('click', () => {
+      const s1 = $('#mkrStart'), e1 = $('#mkrEnd');
+      if (s1) s1.value = b.dataset.start;
+      if (e1) e1.value = b.dataset.end;
+      boxEl.querySelectorAll('.mk-span-pick').forEach(x => x.classList.remove('btn-on'));
+      b.classList.add('btn-on');
+    }));
+  }
+
+  // 按“起秒/止秒”定位原始画面并暂停；强制 raw=1，避免已被裁剪的段把时间轴重映射。
+  function previewRawAt(which) {
+    const idx = parseInt(($('#mkrIdx') || {}).value || '', 10);
+    const raw = which === 'start' ? ($('#mkrStart') || {}).value : ($('#mkrEnd') || {}).value;
+    const t = parseFloat(raw || '');
+    if (!idx || !Number.isFinite(t) || t < 0) { toast('请先填段号和有效的秒数', 'err'); return; }
+    if (!testData || !testData.token) { toast('请先完成解析', 'err'); return; }
+    const u = adminPath() + '/api/test/segment?token=' + encodeURIComponent(testData.token) +
+      '&i=' + idx + '&raw=1';
+    loadHls(u, () => {
+      const v = $('#previewVideo');
+      if (!v) return;
+      const seek = () => { try { v.currentTime = t; v.pause(); } catch (e) { /* noop */ } };
+      if (v.readyState >= 1) setTimeout(seek, 250);
+      else v.addEventListener('loadedmetadata', () => setTimeout(seek, 250), { once: true });
+    });
+    toast('已加载第 ' + idx + ' 段原始画面，定位到 ' + t.toFixed(3) + 's 并暂停', 'ok');
   }
 
   // 区间输入框解析：支持 "105" 或 "105-120"
@@ -2987,11 +3159,12 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
     const bar = $('#markBar');
     if (!bar) return;
     const list = Object.keys(segMarks).map(k => segMarks[k]).sort((a, b) => a.index - b.index);
+    const ranges = segRanges.slice().sort((a, b) => a.index - b.index || a.start - b.start);
     const c = $('#mkCount');
-    if (c) c.textContent = list.length;
-    if (!list.length) {
+    if (c) c.textContent = list.length + ranges.length;
+    if (!list.length && !ranges.length) {
       bar.className = 'mark-bar is-empty';
-      bar.innerHTML = '<span class="mk-tip">未标记：播放定位到广告段后点「标记」，或用「区间标记」批量打标，再点「规则学习建议」生成规则</span>';
+      bar.innerHTML = '<span class="mk-tip">未标记：整段漏判用「整段标记」；广告只占一段的一部分时用「段内时间区间」填写段号+起止秒（首帧=0），再点「规则学习建议」学习可复用模板</span>';
       return;
     }
     const cnt = { ad: 0, keep: 0, suspect: 0 };
@@ -3005,10 +3178,14 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
     });
     const spanTxt = spans.map(s =>
       `<span class="mk-span ${s.kind}">${s.from}${s.to !== s.from ? '-' + s.to : ''}<em>${markLabel(s.kind)}</em></span>`).join('');
+    const rc = { ad: 0, keep: 0, suspect: 0 };
+    ranges.forEach(r => { rc[r.kind] = (rc[r.kind] || 0) + 1; });
+    const rangeTxt = ranges.map(r =>
+      `<span class="mk-span ${r.kind}" title="第 ${r.index} 段内 ${r.start.toFixed(2)}–${r.end.toFixed(2)} 秒">${r.index}: ${r.start.toFixed(2)}–${r.end.toFixed(2)}<em>${markLabel(r.kind)}</em></span>`).join('');
     bar.className = 'mark-bar';
     bar.innerHTML = `
-      <div class="mk-sum"><span class="mk-title">已标记 ${list.length} 段</span>${spanTxt}</div>
-      <div class="mk-cnt">漏判广告 <b>${cnt.ad || 0}</b> · 误判正片 <b>${cnt.keep || 0}</b> · 疑似 <b>${cnt.suspect || 0}</b></div>
+      <div class="mk-sum"><span class="mk-title">已标记 ${list.length} 段</span>${spanTxt}${ranges.length ? `<span class="mk-title">· 段内区间 ${ranges.length} 个</span>${rangeTxt}` : ''}</div>
+      <div class="mk-cnt">整段：漏判广告 <b>${cnt.ad || 0}</b> · 误判正片 <b>${cnt.keep || 0}</b> · 疑似 <b>${cnt.suspect || 0}</b>${ranges.length ? `　段内：广告 <b>${rc.ad || 0}</b> · 正片 <b>${rc.keep || 0}</b> · 疑似 <b>${rc.suspect || 0}</b>` : ''}</div>
       <div class="mk-act">
         <button class="btn btn-primary btn-sm" id="mkLearn">规则学习建议</button>
         <button class="btn btn-ghost btn-sm" id="mkExport">导出标记</button>
@@ -3019,7 +3196,7 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
     $('#mkClearAll').addEventListener('click', async () => {
       if (!confirm('清空本次解析的全部标记？（已保存的标记也会一并删除）')) return;
       clearTimeout(markSaveTimer);
-      segMarks = {};
+      segMarks = {}; segRanges = [];
       renderSegRows(); renderMarkBar();
       await api('/api/test/marks?site_id=' + encodeURIComponent((testData && testData.site_id) || '') +
         '&url=' + encodeURIComponent(currentTestUrl), { method: 'DELETE' });
@@ -3035,7 +3212,8 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
       sub_url: (testData && testData.sub_url) || '',
       total_segs: (testData && testData.total_segs) || 0,
       hits: (testData && testData.hits) || [],
-      segs: Object.keys(segMarks).map(k => segMarks[k]).sort((a, b) => a.index - b.index)
+      segs: Object.keys(segMarks).map(k => segMarks[k]).sort((a, b) => a.index - b.index),
+      ranges: segRanges.slice().sort((a, b) => a.index - b.index || a.start - b.start)
     };
   }
 
@@ -3052,9 +3230,11 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
     if (!currentTestUrl) return;
     const r = await api('/api/test/marks?site_id=' + encodeURIComponent((d && d.site_id) || '') +
       '&url=' + encodeURIComponent(currentTestUrl));
-    if (r.code !== 200 || !r.data || !r.data.segs) return;
+    if (r.code !== 200 || !r.data) return;
     segMarks = {};
-    r.data.segs.forEach(m => { if (m.index) segMarks[m.index] = m; });
+    segRanges = [];
+    (r.data.segs || []).forEach(m => { if (m.index) segMarks[m.index] = m; });
+    (r.data.ranges || []).forEach(m => { if (m.index) segRanges.push(m); });
     renderSegRows();
     renderMarkBar();
   }
@@ -3070,10 +3250,13 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
 
   async function openLearnModal() {
     const list = Object.keys(segMarks).map(k => segMarks[k]).sort((a, b) => a.index - b.index);
-    if (!list.length) { toast('请先标记片段', 'err'); return; }
+    if (!list.length && !segRanges.length) { toast('请先标记片段或段内时间区间', 'err'); return; }
     learnModalOpen('规则学习建议', '<div class="ds-loading">正在分析标记…</div>', '');
     const r = await api('/api/learn/suggest', {
-      method: 'POST', body: { site_id: (testData && testData.site_id) || '', segs: list }
+      method: 'POST', body: {
+        site_id: (testData && testData.site_id) || '', segs: list,
+        ranges: segRanges.slice().sort((a, b) => a.index - b.index || a.start - b.start)
+      }
     });
     if (r.code !== 200) {
       learnModalOpen('规则学习建议', '<div class="empty" style="color:var(--danger)">' + esc(r.msg || '分析失败') + '</div>', '');
@@ -3081,6 +3264,7 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
     }
     learnCache = r.data;
     learnCache.segs = list;
+    learnCache.ranges = segRanges.slice().sort((a, b) => a.index - b.index || a.start - b.start);
     renderLearn(r.data);
   }
 
@@ -3098,6 +3282,8 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
   function renderLearn(d) {
     const st = d.stats || {};
     const spans = d.spans || [];
+    const markedRanges = d.ranges || [];
+    const tpls = d.templates || [];
     const rows = spans.map(s => `
       <tr>
         <td class="sp-range">${s.from}${s.to !== s.from ? '-' + s.to : ''}</td>
@@ -3115,6 +3301,20 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
       ? `<div class="fp-note">${d.dup_fps.length} 组与规则已有指纹重复（容差 ${d.tolerance}s），将跳过</div>` : '';
     const noSite = d.site_id ? '' :
       '<div class="fp-note warn">本次解析未匹配到站点规则，无法一键写入；可复制指纹后到「站点规则」页手动添加。</div>';
+    const rangeNote = markedRanges.length
+      ? `<div class="fp-note">段内区间（${markedRanges.length} 个，秒为段内视频时间、首帧=0）：<span class="mono">${markedRanges.map(r => `#${r.index} ${r.start}–${r.end} ${r.kind}`).join(' ; ')}</span></div>`
+      : '';
+    const tplBlock = (markedRanges.length || (d.existing_templates || []).length || tpls.length)
+      ? `<div class="learn-block" id="lnTplBlock">
+          <div class="learn-h">段内广告区间模板 → 站点规则 ad_templates</div>
+          <div class="learn-tip">模板只保存 32×18 灰度缩略帧特征。下次解析时只在短 DISCONTINUITY 块内匹配，定位到广告区间后精确裁掉；不会把混合段里的正片前缀/后缀整段删除。</div>
+          ${tpls.length ? tpls.map((t, i) => `<div class="fp-card">
+            <div class="fp-h"><input type="checkbox" class="tpl-ck" data-i="${i}" checked> 段内模板 ${i + 1} · ${Number(t.duration || 0).toFixed(2)}s · ${t.frame_count || 0} 帧 · ${(t.samples || []).length} 个特征点</div>
+            <div class="fp-note">ID <span class="mono">${esc(t.id || '')}</span> · 阈值内平均灰度差 ≤ 8/255</div>
+          </div>`).join('') : '<div class="fp-empty">未生成视觉模板：请至少标记一段「广告」区间，且起止秒覆盖完整的段内广告内容（跨段广告请在相邻两段各标一段）。</div>'}
+          ${(d.template_failures || []).length ? `<div class="fp-note warn">模板采样失败：${esc((d.template_failures || []).join('；'))}</div>` : ''}
+          ${(d.existing_templates || []).length ? `<div class="fp-note">规则中已有 ${d.existing_templates.length} 个段内模板：<span class="mono">${esc((d.existing_templates || []).join(', '))}</span></div>` : ''}
+        </div>` : '';
 
     // 指纹与正片同构预警：仅按时长滑动匹配会把正片成片误删（如正片大量 4.0s 段而广告也是 4.0s 段）
     const ld = d.low_distinct || [];
@@ -3165,7 +3365,7 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
         <div class="learn-tip">结构型模式（sequence / blockcut / slicebatch / shortblock）下，时长指纹只作补充判据兜底并受 30% 安全闸门约束；若主检测长期漏判，可切换为 fingerprint 让指纹成为主判据。</div>
       </div>`;
 
-    const writable = (fps.length + kpfps.length + rmfps.length) > 0;
+    const writable = (fps.length + kpfps.length + rmfps.length + tpls.length) > 0;
 
     learnModalOpen('规则学习建议 · ' + (d.site_name || '未匹配站点'), `
       <div class="learn-block">
@@ -3174,18 +3374,20 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
           <span class="warn">漏判广告 <b>${st.missed || 0}</b></span>
           <span class="info">误判正片 <b>${st.wrong || 0}</b></span>
           <span>疑似 <b>${st.suspect || 0}</b></span>
+          <span class="info">段内区间 <b>${markedRanges.length}</b></span>
           <span class="muted">当前检测方式：${esc(d.detect_mode || '-')}</span>
         </div>
         <table class="learn-tb">
           <thead><tr><th>区间</th><th>人工判定</th><th>总时长</th><th>时长序列（指纹）</th></tr></thead>
-          <tbody>${rows}</tbody>
+          <tbody>${rows || '<tr><td colspan="4" style="color:var(--muted);">没有整段标记；本次学习以段内区间 / 模板为主</td></tr>'}</tbody>
         </table>
+        ${rangeNote}
       </div>
       <div class="learn-block">
         <div class="learn-h">候选时长指纹 → 站点规则 fingerprints</div>
         ${fpBlocks}${dupNote}${ldBlock}${noSite}
       </div>
-      ${kpBlock}${rmBlock}${linkBlock}
+      ${kpBlock}${rmBlock}${tplBlock}${linkBlock}
       <div class="learn-block">
         <div class="learn-h">内容哈希（可选，更强但需抓取源站）</div>
         <div class="learn-tip">按「广告」标记段抓取 TS 前 256KB 计算 SHA256 → 写入 ads_hashes，可精确剔除同一广告素材。</div>
@@ -3233,13 +3435,15 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
     const mode = modeEl ? modeEl.value : '';
     const kpArr = $$('#lnKeepBlock .kp-ck:checked').map(x => (d.keep_fps || [])[parseInt(x.dataset.i, 10)]).filter(Boolean);
     const rmArr = $$('#lnRemoveBlock .rm-ck:checked').map(x => ((d.remove_fps || [])[parseInt(x.dataset.i, 10)] || {}).fp).filter(x => x && x.length);
-    if (!fps.length && !hashes.length && !kpArr.length && !rmArr.length && !mode) {
+    const tplArr = $$('#lnTplBlock .tpl-ck:checked').map(x => (d.templates || [])[parseInt(x.dataset.i, 10)]).filter(Boolean);
+    if (!fps.length && !hashes.length && !kpArr.length && !rmArr.length && !tplArr.length && !mode) {
       toast('没有勾选任何要写入的内容', 'err'); return;
     }
     let tip = '将写入站点「' + (d.site_name || d.site_id) + '」：\n指纹 ' + fps.length + ' 组';
     if (kpArr.length) tip += '、保护指纹 ' + kpArr.length + ' 组';
     if (rmArr.length) tip += '、移除误判指纹 ' + rmArr.length + ' 组';
     tip += '、内容哈希 ' + hashes.length + ' 组';
+    if (tplArr.length) tip += '、段内视觉模板 ' + tplArr.length + ' 个';
     if (mode) tip += '\n检测方式切换为：' + mode;
     tip += '\n写入前自动备份 rules.json，确认继续？';
     if (!confirm(tip)) return;
@@ -3247,6 +3451,7 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
       method: 'POST', body: {
         site_id: d.site_id, fingerprints: fps, hashes: hashes,
         detect_mode: mode, remove_fingerprints: rmArr, keep_fingerprints: kpArr,
+        templates: tplArr,
         note: (currentTestUrl || '').slice(0, 60)
       }
     });
@@ -3315,6 +3520,7 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
     resetThumbSystem();
     testData = null;
     segMarks = {};
+    segRanges = [];
     learnCache = null;
     currentTestUrl = '';
     hlsPlaylistUrl = '';

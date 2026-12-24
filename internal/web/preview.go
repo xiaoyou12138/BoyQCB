@@ -5,9 +5,11 @@ import (
 	"encoding/hex"
 	"io"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"dytt_parser_go/internal/core"
@@ -20,6 +22,10 @@ type previewEntry struct {
 	Clean  string
 	Base   string
 	Segs   []core.SegmentView
+	Plan   *core.CleanPlan
+	Subdir string
+	cutsMu sync.Mutex
+	Cuts   map[int][]float64
 	Expire time.Time
 }
 
@@ -46,10 +52,20 @@ func (s *Server) putPreview(res *core.PreviewResult) string {
 		Clean:  res.CleanText,
 		Base:   res.BaseURL,
 		Segs:   res.Segments,
+		Plan:   res.Plan,
+		Subdir: subdirOfPlan(res.Plan),
+		Cuts:   map[int][]float64{},
 		Expire: now.Add(previewTTL),
 	}
 	s.prevMu.Unlock()
 	return token
+}
+
+func subdirOfPlan(p *core.CleanPlan) string {
+	if p == nil {
+		return ""
+	}
+	return p.CacheSubdir
 }
 
 func (s *Server) getPreview(token string) *previewEntry {
@@ -105,17 +121,80 @@ func (s *Server) handleTestSegment(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]interface{}{"code": 404, "msg": "片段不存在"})
 		return
 	}
-	target := int(seg.Dur)
+	// 段内裁剪后单段时长变短：EXTINF 与 TARGETDURATION 必须用裁剪后的时长，
+	// 否则播放器会按原始 EXTINF 等待，出现缓冲/结束异常。
+	dur := seg.Dur
+	rawMode := r.URL.Query().Get("raw") == "1"
+	if !rawMode && e.Plan != nil {
+		if tr, ok := e.Plan.Trims[seg.Index]; ok && tr.Duration > 0 {
+			dur = tr.Duration
+		}
+	}
+	target := int(dur)
+	if float64(target) < dur {
+		target++
+	}
 	if target < 1 {
 		target = 10
 	}
+	tsURL := s.adminPath() + "/api/test/ts?token=" + e.Token + "&i=" + strconv.Itoa(seg.Index)
+	if rawMode {
+		tsURL += "&raw=1"
+	}
 	body := "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:" + strconv.Itoa(target) +
 		"\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:" +
-		strconv.FormatFloat(seg.Dur, 'f', 3, 64) + ",\n" + s.adminPath() +
-		"/api/test/ts?token=" + e.Token + "&i=" + strconv.Itoa(seg.Index) + "\n#EXT-X-ENDLIST\n"
+		strconv.FormatFloat(dur, 'f', 6, 64) + ",\n" + tsURL + "\n#EXT-X-ENDLIST\n"
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = io.WriteString(w, body)
+}
+
+// handleTestCuts 返回指定片段的候选画面切点（秒，相对该段第一帧），供段内区间做选择式填写。
+// 结果按 token+段号缓存，避免反复下载/解码同一段。
+func (s *Server) handleTestCuts(w http.ResponseWriter, r *http.Request) {
+	e := s.getPreview(r.URL.Query().Get("token"))
+	if e == nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{"code": 403, "msg": "预览已过期，请重新解析"})
+		return
+	}
+	idx, _ := strconv.Atoi(r.URL.Query().Get("i"))
+	var seg *core.SegmentView
+	for i := range e.Segs {
+		if e.Segs[i].Index == idx {
+			seg = &e.Segs[i]
+			break
+		}
+	}
+	if seg == nil || strings.TrimSpace(seg.URL) == "" {
+		writeJSON(w, http.StatusOK, map[string]interface{}{"code": 404, "msg": "片段不存在"})
+		return
+	}
+	e.cutsMu.Lock()
+	cached, ok := e.Cuts[idx]
+	e.cutsMu.Unlock()
+	if ok && len(cached) > 0 {
+		writeJSON(w, http.StatusOK, map[string]interface{}{"code": 200, "data": map[string]interface{}{
+			"index": idx, "dur": seg.Dur, "cuts": cached, "cached": true,
+		}})
+		return
+	}
+	p := s.parser_()
+	raw, err := core.FetchTSBytes(p.Client, seg.URL, p.UA, 200<<20)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{"code": 502, "msg": "抓取片段失败: " + err.Error()})
+		return
+	}
+	cuts, err := core.DetectShotCuts(raw, seg.Dur)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{"code": 500, "msg": err.Error()})
+		return
+	}
+	e.cutsMu.Lock()
+	e.Cuts[idx] = cuts
+	e.cutsMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]interface{}{"code": 200, "data": map[string]interface{}{
+		"index": idx, "dur": seg.Dur, "cuts": cuts, "cached": false,
+	}})
 }
 
 // handleTestTS 片段代理：按段号取绝对地址，后端代抓后转发（带 UA / Referer）
@@ -136,6 +215,27 @@ func (s *Server) handleTestTS(w http.ResponseWriter, r *http.Request) {
 	if abs == "" {
 		http.Error(w, "segment not found", http.StatusNotFound)
 		return
+	}
+	rawMode := r.URL.Query().Get("raw") == "1"
+	if !rawMode && e.Plan != nil {
+		if trim, ok := e.Plan.Trims[idx]; ok {
+			p := s.parser_()
+			path, err := p.MaterializeSegmentTrim(trim, e.Subdir)
+			if err != nil {
+				http.Error(w, "trim failed: "+err.Error(), http.StatusBadGateway)
+				return
+			}
+			f, err := os.Open(path)
+			if err != nil {
+				http.Error(w, "trim cache unreadable", http.StatusInternalServerError)
+				return
+			}
+			defer f.Close()
+			st, _ := f.Stat()
+			w.Header().Set("Content-Type", "video/mp2t")
+			http.ServeContent(w, r, "segment.ts", st.ModTime(), f)
+			return
+		}
 	}
 
 	p := s.parser_()
@@ -192,7 +292,11 @@ func buildPlaylist(e *previewEntry, kind, adminPath string) string {
 		t := strings.TrimSpace(l)
 		if t != "" && !strings.HasPrefix(t, "#") {
 			if k < len(kept) {
-				out = append(out, adminPath+"/api/test/ts?token="+e.Token+"&i="+strconv.Itoa(kept[k].Index))
+				u := adminPath + "/api/test/ts?token=" + e.Token + "&i=" + strconv.Itoa(kept[k].Index)
+				if kind == "origin" {
+					u += "&raw=1"
+				}
+				out = append(out, u)
 				k++
 			} else {
 				out = append(out, l)

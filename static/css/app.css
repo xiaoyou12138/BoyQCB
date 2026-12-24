@@ -434,6 +434,13 @@ textarea.inp, .field textarea {
 .mk-input{width: 62px;padding: 4px 6px;border: 1px solid var(--border);border-radius: 4px;font-size: 12px;text-align: center;background: var(--surface);color: var(--text)}
 .mk-select{padding: 4px 6px;border: 1px solid var(--border);border-radius: 4px;font-size: 12px;background: var(--surface);color: var(--text)}
 
+/* 段内切点候选（选择式填写） */
+.mk-cuts{padding: 8px 12px;border-top: 1px solid var(--border);background: var(--surface);}
+.mk-cuts .mk-tip{font-size: 12px;color: var(--muted);line-height: 1.6}
+.mk-cuts .mk-label{display: inline-block;width: 62px;font-size: 12px;color: var(--muted)}
+.mk-cuts .mk-cut{font-variant-numeric: tabular-nums}
+.mk-cuts .mk-cut.btn-on{border-color: var(--primary);color: var(--primary);font-weight: 600}
+
 .mark-bar{display: flex;align-items: center;gap: 12px;padding: 8px 12px;border-top: 1px solid var(--border);background: var(--surface-2);flex-wrap: wrap}
 .mark-bar.is-empty{background: var(--surface-2)}
 .mark-bar .mk-tip{font-size: 12px;color: var(--muted)}

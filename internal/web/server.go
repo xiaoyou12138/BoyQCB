@@ -289,6 +289,9 @@ func (s *Server) needIPGuard(path string) bool {
 	if path == "/cache" || strings.HasPrefix(path, "/cache/") {
 		return true
 	}
+	if path == "/api/clean/ts" {
+		return true
+	}
 	// 对外解析接口：默认 /api/clean + 系统设置里启用的自定义接口地址
 	return s.isCleanPath(path)
 }
@@ -331,6 +334,11 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request) {
 	if low := strings.ToLower(path); low == "/data" || strings.HasPrefix(low, "/data/") {
 		s.logger.Write("WARN", "admin", "探测 data 目录（已伪装 404） "+clientIP(r)+" "+r.Method+" "+path)
 		http.NotFound(w, r)
+		return
+	}
+	// 段内裁剪媒体端点固定且只接受服务端写出的 plan sidecar，优先于可配置的解析接口匹配。
+	if path == "/api/clean/ts" {
+		s.handleCleanTS(w, r)
 		return
 	}
 	// 对外解析接口：默认 /api/clean + 系统设置里启用的自定义接口地址，请求进来按相同逻辑解析
@@ -381,6 +389,8 @@ func (s *Server) adminAPI(w http.ResponseWriter, r *http.Request) {
 		s.requireAuth(s.handleTestPlaylist)(w, r)
 	case sub == "/test/segment":
 		s.requireAuth(s.handleTestSegment)(w, r)
+	case sub == "/test/cuts":
+		s.requireAuth(s.handleTestCuts)(w, r)
 	case sub == "/test/ts":
 		s.requireAuth(s.handleTestTS)(w, r)
 	case sub == "/test/marks":

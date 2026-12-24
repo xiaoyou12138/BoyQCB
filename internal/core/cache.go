@@ -76,7 +76,7 @@ func (c *Cache) CleanRoot() int {
 		if e.IsDir() {
 			continue
 		}
-		if strings.HasSuffix(e.Name(), ".m3u8") {
+		if isManagedCacheFile(e.Name()) {
 			_ = os.Remove(filepath.Join(c.Dir, e.Name()))
 			n++
 		}
@@ -93,17 +93,17 @@ func (c *Cache) CleanSites(subdirs []string) int {
 			continue
 		}
 		dir := filepath.Join(c.Dir, sub)
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, f := range entries {
-			if f.IsDir() || !strings.HasSuffix(f.Name(), ".m3u8") {
-				continue
+		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+			if err != nil || d == nil || d.IsDir() {
+				return nil
 			}
-			_ = os.Remove(filepath.Join(dir, f.Name()))
-			n++
-		}
+			if isManagedCacheFile(d.Name()) {
+				if os.Remove(p) == nil {
+					n++
+				}
+			}
+			return nil
+		})
 	}
 	return n
 }
@@ -124,40 +124,22 @@ func (c *Cache) CleanPreview() int {
 	return n
 }
 
-// walkAndRemove 遍历缓存目录按条件删除 m3u8 文件；subOnly 非空时只处理该子目录
+// walkAndRemove 遍历缓存目录按条件删除 m3u8 / sidecar / 裁剪 TS；subOnly 非空时只处理该子目录
 func (c *Cache) walkAndRemove(match func(name string) bool, subOnly string) int {
 	n := 0
-	roots := []string{c.Dir}
+	root := c.Dir
 	if subOnly != "" {
-		roots = []string{filepath.Join(c.Dir, subOnly)}
+		root = filepath.Join(c.Dir, subOnly)
 	}
-	for _, root := range roots {
-		entries, err := os.ReadDir(root)
-		if err != nil {
-			continue
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d == nil || d.IsDir() || !isManagedCacheFile(d.Name()) || !match(d.Name()) {
+			return nil
 		}
-		for _, e := range entries {
-			if e.IsDir() {
-				subFiles, err := os.ReadDir(filepath.Join(root, e.Name()))
-				if err != nil {
-					continue
-				}
-				for _, f := range subFiles {
-					if !strings.HasSuffix(f.Name(), ".m3u8") || !match(f.Name()) {
-						continue
-					}
-					_ = os.Remove(filepath.Join(root, e.Name(), f.Name()))
-					n++
-				}
-				continue
-			}
-			if !strings.HasSuffix(e.Name(), ".m3u8") || !match(e.Name()) {
-				continue
-			}
-			_ = os.Remove(filepath.Join(root, e.Name()))
+		if os.Remove(p) == nil {
 			n++
 		}
-	}
+		return nil
+	})
 	return n
 }
 
@@ -165,31 +147,17 @@ func (c *Cache) walkAndRemove(match func(name string) bool, subOnly string) int 
 func (c *Cache) CleanExpired() int {
 	cutoff := time.Now().Add(-c.TTL)
 	n := 0
-	entries, err := os.ReadDir(c.Dir)
-	if err != nil {
-		return 0
-	}
-	for _, e := range entries {
-		if e.IsDir() {
-			subFile, err := os.ReadDir(filepath.Join(c.Dir, e.Name()))
-			if err != nil {
-				continue
-			}
-			for _, f := range subFile {
-				if strings.HasSuffix(f.Name(), ".m3u8") {
-					if info, err := f.Info(); err == nil && info.ModTime().Before(cutoff) {
-						_ = os.Remove(filepath.Join(c.Dir, e.Name(), f.Name()))
-						n++
-					}
-				}
-			}
-		} else if strings.HasSuffix(e.Name(), ".m3u8") {
-			if info, err := e.Info(); err == nil && info.ModTime().Before(cutoff) {
-				_ = os.Remove(filepath.Join(c.Dir, e.Name()))
+	_ = filepath.WalkDir(c.Dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d == nil || d.IsDir() || !isManagedCacheFile(d.Name()) {
+			return nil
+		}
+		if info, ierr := d.Info(); ierr == nil && info.ModTime().Before(cutoff) {
+			if os.Remove(p) == nil {
 				n++
 			}
 		}
-	}
+		return nil
+	})
 	return n
 }
 
@@ -202,30 +170,20 @@ func (c *Cache) CleanByDays(days int) int {
 		cutoff = time.Now().Add(365 * 24 * time.Hour) // 未来时间=全部删
 	}
 	n := 0
-	entries, err := os.ReadDir(c.Dir)
-	if err != nil {
-		return 0
-	}
-	for _, e := range entries {
-		if e.IsDir() {
-			subFile, err := os.ReadDir(filepath.Join(c.Dir, e.Name()))
-			if err != nil {
-				continue
-			}
-			for _, f := range subFile {
-				if strings.HasSuffix(f.Name(), ".m3u8") {
-					if info, err := f.Info(); err == nil && info.ModTime().Before(cutoff) {
-						_ = os.Remove(filepath.Join(c.Dir, e.Name(), f.Name()))
-						n++
-					}
-				}
-			}
-		} else if strings.HasSuffix(e.Name(), ".m3u8") {
-			if info, err := e.Info(); err == nil && info.ModTime().Before(cutoff) {
-				_ = os.Remove(filepath.Join(c.Dir, e.Name()))
+	_ = filepath.WalkDir(c.Dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d == nil || d.IsDir() || !isManagedCacheFile(d.Name()) {
+			return nil
+		}
+		if info, ierr := d.Info(); ierr == nil && info.ModTime().Before(cutoff) {
+			if os.Remove(p) == nil {
 				n++
 			}
 		}
-	}
+		return nil
+	})
 	return n
+}
+
+func isManagedCacheFile(name string) bool {
+	return strings.HasSuffix(name, ".m3u8") || strings.HasSuffix(name, ".plan.json") || strings.HasSuffix(name, ".ts")
 }

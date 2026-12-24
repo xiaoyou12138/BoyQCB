@@ -7,7 +7,7 @@ import (
 )
 
 // 版本号
-const Version = "1.3.3-rc.1"
+const Version = "1.3.3-rc.2"
 
 // Settings 全局运行配置（对应 PHP rules.php 中的各全局量）
 type Settings struct {
@@ -65,18 +65,19 @@ type Site struct {
 	Fingerprints [][]float64 `json:"fingerprints"`           // 多组特征码：任一命中即剔除（应对同一站点多种广告形态）
 	// 保护指纹（正片指纹）：命中该时长序列的片段禁止剔除，用于修正「正片被误判为广告」
 	// 由测试页规则学习对「误判（keep）」标记自动生成并写回，任何检测方式下都优先于剔除生效
-	KeepFingerprint  []float64   `json:"keep_fingerprint,omitempty"`
-	KeepFingerprints [][]float64 `json:"keep_fingerprints,omitempty"`
-	AdsHashes        []HashGroup `json:"ads_hashes,omitempty"` // 广告内容哈希组（可选）
-	FilterRegex      []string    `json:"filter_regex"`         // 广告过滤正则列表
-	IndexMode        string      `json:"index_mode"`           // 索引模式：auto(默认，跟随主索引) / single(单级列表) / fixed(固定子路径)
-	DetectMode       string      `json:"detect_mode"`          // 广告检测方式：sequence(默认，TS 序列连贯性) / fingerprint(时长指纹) / hash(内容哈希)
-	StreamPick       string      `json:"stream_pick"`          // 码率选择：first(默认) / highest / lowest
-	FixedSub         string      `json:"fixed_sub,omitempty"`  // 固定子路径（index_mode=fixed 时生效）
-	ProxyURL         string      `json:"proxy_url,omitempty"`  // 站点级出网代理（覆盖全局；填 - 或 direct 表示强制直连）
-	Enabled          bool        `json:"enabled"`              // 启用/禁用
-	Sort             int         `json:"sort"`                 // 排序码
-	Remark           string      `json:"remark"`               // 备注
+	KeepFingerprint  []float64    `json:"keep_fingerprint,omitempty"`
+	KeepFingerprints [][]float64  `json:"keep_fingerprints,omitempty"`
+	AdsHashes        []HashGroup  `json:"ads_hashes,omitempty"`   // 广告内容哈希组（可选）
+	FilterRegex      []string     `json:"filter_regex"`           // 广告过滤正则列表
+	IndexMode        string       `json:"index_mode"`             // 索引模式：auto(默认，跟随主索引) / single(单级列表) / fixed(固定子路径)
+	DetectMode       string       `json:"detect_mode"`            // 广告检测方式：sequence(默认，TS 序列连贯性) / fingerprint(时长指纹) / hash(内容哈希)
+	StreamPick       string       `json:"stream_pick"`            // 码率选择：first(默认) / highest / lowest
+	FixedSub         string       `json:"fixed_sub,omitempty"`    // 固定子路径（index_mode=fixed 时生效）
+	ProxyURL         string       `json:"proxy_url,omitempty"`    // 站点级出网代理（覆盖全局；填 - 或 direct 表示强制直连）
+	AdTemplates      []AdTemplate `json:"ad_templates,omitempty"` // 段内广告视觉模板（人工标记区间学习产物）
+	Enabled          bool         `json:"enabled"`                // 启用/禁用
+	Sort             int          `json:"sort"`                   // 排序码
+	Remark           string       `json:"remark"`                 // 备注
 }
 
 // PrefixList 合并新旧字段，返回全部 URL 匹配前缀（去重、去空）
@@ -205,12 +206,14 @@ type Segment struct {
 
 // SegmentView 片段明细（测试页定位与播放预览使用）
 type SegmentView struct {
-	Index int     `json:"index"` // 段号（1-based，与原始 m3u8 中的顺序一致）
-	Dur   float64 `json:"dur"`   // 时长（秒）
-	URI   string  `json:"uri"`   // 原始写法（可能是相对路径）
-	URL   string  `json:"url"`   // 补全后的绝对地址
-	Ad    bool    `json:"ad"`    // 是否命中广告区间
-	Start float64 `json:"start"` // 在原始列表中的起始时间（秒）
+	Index    int         `json:"index"`               // 段号（1-based，与原始 m3u8 中的顺序一致）
+	Dur      float64     `json:"dur"`                 // 时长（秒）
+	URI      string      `json:"uri"`                 // 原始写法（可能是相对路径）
+	URL      string      `json:"url"`                 // 补全后的绝对地址
+	Ad       bool        `json:"ad"`                  // 整段命中广告（整段删除）；段内部分命中见 ad_ranges
+	Start    float64     `json:"start"`               // 在原始列表中的起始时间（秒）
+	AdRanges []TimeRange `json:"ad_ranges,omitempty"` // 段内广告区间（相对该段第一帧视频）
+	Trimmed  bool        `json:"trimmed,omitempty"`   // 是否由段内裁剪保留
 }
 
 // IPRule IP 授权规则：单 IP 或 CIDR 网段
