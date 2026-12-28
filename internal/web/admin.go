@@ -172,8 +172,9 @@ func (s *Server) handleSitesItem(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodPut:
-		// 站点表单不管理「保护指纹 / 内容哈希」（由测试页规则学习写入），
-		// 而本接口是整体替换，缺省时继承旧值，避免学习成果被保存站点时清掉
+		// 站点表单不管理「保护指纹 / 内容哈希 / 段内模板 / 码率闸门 / 插播位参数」等字段
+		// （由测试页规则学习、规则文件或专用接口维护），而本接口是整体替换：
+		// 请求里缺省的字段一律继承旧值，避免一次「保存」把这些规则清掉。
 		var raw map[string]json.RawMessage
 		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
 			writeJSON(w, http.StatusOK, map[string]interface{}{"code": 403, "msg": "参数错误: " + err.Error()})
@@ -186,15 +187,7 @@ func (s *Server) handleSitesItem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if old, ok := s.findSite(id); ok {
-			if _, has := raw["keep_fingerprint"]; !has {
-				f.KeepFingerprint = old.KeepFingerprint
-			}
-			if _, has := raw["keep_fingerprints"]; !has {
-				f.KeepFingerprints = old.KeepFingerprints
-			}
-			if _, has := raw["ads_hashes"]; !has {
-				f.AdsHashes = old.AdsHashes
-			}
+			inheritUnmanagedSiteFields(&f, &old, raw)
 		}
 		f.ID = id
 		if f.CacheSubdir == "" {
@@ -251,6 +244,46 @@ func (s *Server) handleSitesItem(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]interface{}{"code": 200, "msg": "已删除"})
 	default:
 		writeJSON(w, http.StatusOK, map[string]interface{}{"code": 403, "msg": "不支持的方法"})
+	}
+}
+
+// inheritUnmanagedSiteFields 为「整体替换式」的站点 PUT 补回请求中缺省、且站点编辑表单
+// 并不管理的规则字段：保护指纹 / 内容哈希（测试页规则学习写入）、段内广告模板、
+// 码率闸门、短块处理策略、以及插播位 cue 规则（cue_seconds / cue_window /
+// cue_max_block_sec / cue_max_block_segs）。
+//
+// 判定依据是请求 JSON 里是否「显式出现」该字段：缺省 → 继承旧值；显式给出（包括空数组
+// 或 0）→ 采用请求值，从而保留 API 主动修改 / 清空这些字段的能力。
+func inheritUnmanagedSiteFields(f, old *core.Site, raw map[string]json.RawMessage) {
+	if _, has := raw["keep_fingerprint"]; !has {
+		f.KeepFingerprint = old.KeepFingerprint
+	}
+	if _, has := raw["keep_fingerprints"]; !has {
+		f.KeepFingerprints = old.KeepFingerprints
+	}
+	if _, has := raw["ads_hashes"]; !has {
+		f.AdsHashes = old.AdsHashes
+	}
+	if _, has := raw["ad_templates"]; !has {
+		f.AdTemplates = old.AdTemplates
+	}
+	if _, has := raw["range_gate_k"]; !has {
+		f.RangeGateK = old.RangeGateK
+	}
+	if _, has := raw["range_block_policy"]; !has {
+		f.RangeBlockPolicy = old.RangeBlockPolicy
+	}
+	if _, has := raw["cue_seconds"]; !has {
+		f.CueSeconds = old.CueSeconds
+	}
+	if _, has := raw["cue_window"]; !has {
+		f.CueWindow = old.CueWindow
+	}
+	if _, has := raw["cue_max_block_sec"]; !has {
+		f.CueMaxBlockSec = old.CueMaxBlockSec
+	}
+	if _, has := raw["cue_max_block_segs"]; !has {
+		f.CueMaxBlockSegs = old.CueMaxBlockSegs
 	}
 }
 
@@ -534,26 +567,26 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"code": 200,
 			"settings": map[string]interface{}{
-				"cache_ttl_days":        float64(cfg.Settings.CacheTTL) / 86400,
-				"cache_auto_clean":      cfg.Settings.CacheAutoClean,
-				"cache_clean_every_h":   cfg.Settings.CacheCleanEveryH,
-				"cache_clean_unit":      normCleanUnit(cfg.Settings.CacheCleanUnit),
-				"cache_clean_types":     normCleanTypes(cfg.Settings.CacheCleanTypes),
-				"cache_clean_sites":     cfg.Settings.CacheCleanSites,
-				"cache_clean_days":      cfg.Settings.CacheCleanDays,
-				"cache_scheme":          normCacheScheme(cfg.Settings.CacheScheme),
-				"cors_allow_origin":     cfg.Settings.CORSAllowOrigin,
-				"admin_path":            s.adminPath(),
-				"proxy_pool_enable":     cfg.Settings.ProxyPoolEnable,
-				"proxy_pool_api":        cfg.Settings.ProxyPoolAPI,
-				"proxy_pool_protocol":   cfg.Settings.ProxyPoolProtocol,
-				"proxy_pool_count":      cfg.Settings.ProxyPoolCount,
-				"proxy_pool_country":    cfg.Settings.ProxyPoolCountry,
-				"proxy_pool_refresh_m":  cfg.Settings.ProxyPoolRefreshM,
-				"proxy_pool_strategy":   cfg.Settings.ProxyPoolStrategy,
-				"proxy_pool_fail_max":   cfg.Settings.ProxyPoolFailMax,
-				"proxy_pool_manual":     cfg.Settings.ProxyPoolManual,
-				"ip_access_enable":      cfg.Settings.IPAccessEnable,
+				"cache_ttl_days":       float64(cfg.Settings.CacheTTL) / 86400,
+				"cache_auto_clean":     cfg.Settings.CacheAutoClean,
+				"cache_clean_every_h":  cfg.Settings.CacheCleanEveryH,
+				"cache_clean_unit":     normCleanUnit(cfg.Settings.CacheCleanUnit),
+				"cache_clean_types":    normCleanTypes(cfg.Settings.CacheCleanTypes),
+				"cache_clean_sites":    cfg.Settings.CacheCleanSites,
+				"cache_clean_days":     cfg.Settings.CacheCleanDays,
+				"cache_scheme":         normCacheScheme(cfg.Settings.CacheScheme),
+				"cors_allow_origin":    cfg.Settings.CORSAllowOrigin,
+				"admin_path":           s.adminPath(),
+				"proxy_pool_enable":    cfg.Settings.ProxyPoolEnable,
+				"proxy_pool_api":       cfg.Settings.ProxyPoolAPI,
+				"proxy_pool_protocol":  cfg.Settings.ProxyPoolProtocol,
+				"proxy_pool_count":     cfg.Settings.ProxyPoolCount,
+				"proxy_pool_country":   cfg.Settings.ProxyPoolCountry,
+				"proxy_pool_refresh_m": cfg.Settings.ProxyPoolRefreshM,
+				"proxy_pool_strategy":  cfg.Settings.ProxyPoolStrategy,
+				"proxy_pool_fail_max":  cfg.Settings.ProxyPoolFailMax,
+				"proxy_pool_manual":    cfg.Settings.ProxyPoolManual,
+				"ip_access_enable":     cfg.Settings.IPAccessEnable,
 			},
 		})
 	case http.MethodPost:

@@ -134,12 +134,37 @@
             <option value="sequence">sequence（TS 序列连贯性，推荐）</option>
             <option value="blockcut">blockcut（广告块尾部截断，同目录广告专用）</option>
                                         <option value="slicebatch">slicebatch（切片批次mtime，同目录同批广告专用）</option>
-                                        <option value="shortblock">shortblock（孤立短块，DISCONTINUITY少、正片块极长）</option>
+            <option value="shortblock">shortblock（孤立短块，DISCONTINUITY少、正片块极长）</option>
+            <option value="cueblock">cueblock（插播时段短块，广告固定在约10/30分钟，不用 ffmpeg）</option>
         <option value="slicebatch">slicebatch（切片批次 mtime，同目录广告专用）</option>
             <option value="fingerprint">fingerprint（时长/路径特征）</option>
             <option value="both">both（指纹+哈希）</option>
             <option value="hash">hash（内容哈希）</option>
           </select>
+        </label>
+        <label class="field field-full">
+          <span>插播位段内定界（检测方式=cueblock 时生效）</span>
+          <select id="f-cuetrim">
+            <option value="selfsup">selfsup（推荐：跨插播位重复素材自监督，只删两个插播位里复投的广告素材，其余一律保留正片）</option>
+            <option value="block">block（只做插播位粗定位后整块删除：快、不下载不解码，但块内正片会一起没）</option>
+            <option value="off">off（不处理插播位：原样保留，广告会留着）</option>
+          </select>
+        </label>
+        <label class="field field-full cue-field">
+          <span title="检测方式=cueblock 时生效。广告插在约 10/30/60/100 分钟处时填 600,1820,3640,6060；逗号分隔的秒数。">插播位时段 cue_seconds（秒，逗号分隔）</span>
+          <input type="text" id="f-cuesecs" placeholder="600,1820,3640,6060">
+        </label>
+        <label class="field cue-field">
+          <span title="cue 没有落在任何块内时，允许块起点≈cue 的容差（秒），默认 8">cue 窗口 cue_window（秒，默认 8）</span>
+          <input type="number" id="f-cuewindow" step="0.1" min="0" placeholder="8">
+        </label>
+        <label class="field cue-field">
+          <span title="插播位对应短块允许的最大总时长（秒），默认 35；超过则视为正片块、该处不判广告">块时长上限 cue_max_block_sec（默认 35 秒）</span>
+          <input type="number" id="f-cuemaxsec" step="0.1" min="0" placeholder="35">
+        </label>
+        <label class="field cue-field">
+          <span title="插播位对应短块允许的最大片数，默认 5；超过则视为正片块、该处不判广告">块片数上限 cue_max_block_segs（默认 5 片）</span>
+          <input type="number" id="f-cuemaxsegs" min="1" placeholder="5">
         </label>
         <label class="field">
           <span>索引模式</span>

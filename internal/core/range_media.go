@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -27,7 +26,11 @@ func (p *Parser) MaterializeSegmentTrim(trim SegmentTrim, cacheSubdir string) (s
 		return "", fmt.Errorf("无效的裁剪区间")
 	}
 	outPath := TrimCachePath(p.Cache.Dir, cacheSubdir, trim)
+	spanAll := StartSpan("trim.materialize", "seg", trim.Index, "from", trim.StartFrame, "to", trim.EndFrame,
+		"fps", trim.FPS)
+	defer func() { spanAll.End() }()
 	if st, err := os.Stat(outPath); err == nil && st.Size() > 0 {
+		spanAll.Attr("cache_hit", true)
 		return outPath, nil
 	}
 	lockV, _ := trimBuildLocks.LoadOrStore(outPath, &sync.Mutex{})
@@ -35,12 +38,15 @@ func (p *Parser) MaterializeSegmentTrim(trim SegmentTrim, cacheSubdir string) (s
 	mu.Lock()
 	defer mu.Unlock()
 	if st, err := os.Stat(outPath); err == nil && st.Size() > 0 {
+		spanAll.Attr("cache_hit_after_lock", true)
 		return outPath, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(outPath), 0755); err != nil {
 		return "", err
 	}
+	fSpan := StartSpan("trim.fetch", "seg", trim.Index, "src", trim.SourceURL)
 	raw, err := fetchTSResource(p.Client, trim.SourceURL, p.UA, 160<<20)
+	fSpan.End("bytes", len(raw), "err", errStr(err))
 	if err != nil {
 		return "", fmt.Errorf("抓取源 TS: %w", err)
 	}
@@ -60,7 +66,9 @@ func (p *Parser) MaterializeSegmentTrim(trim SegmentTrim, cacheSubdir string) (s
 	}
 	defer os.Remove(inPath)
 
+	pSpan := StartSpan("trim.probe", "seg", trim.Index, "bytes", len(raw))
 	vStart, aStart, hasAudio, fps, err := probeTrimSource(inPath)
+	pSpan.End("fps", fps, "vstart", vStart, "astart", aStart, "hasAudio", hasAudio, "err", errStr(err))
 	if err != nil {
 		return "", err
 	}
@@ -98,15 +106,33 @@ func (p *Parser) MaterializeSegmentTrim(trim SegmentTrim, cacheSubdir string) (s
 	args = append(args, tmpOut)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	cmd, err := mediaCommand(ctx, "ffmpeg", args...)
+	if err != nil {
+		_ = os.Remove(tmpOut)
+		return "", err
+	}
+	eSpan := StartSpan("trim.encode", "seg", trim.Index, "frames", keepFrames, "hasAudio", hasAudio)
 	if out, err := cmd.CombinedOutput(); err != nil {
+		eSpan.End("err", errStr(err))
 		_ = os.Remove(tmpOut)
 		return "", fmt.Errorf("ffmpeg 重编码失败: %v %s", err, strings.TrimSpace(string(out)))
 	}
-	gotFrames, err := probeFrameCount(tmpOut)
-	if err != nil || gotFrames != keepFrames {
+	// 用 traceFileSize：End 的实参会无条件求值，账本关闭时不能因此产生 os.Stat。
+	eSpan.End("out_bytes", traceFileSize(tmpOut))
+	// S4：帧数校验改「Go 数 TS 访问单元」，HEVC/未知编码/解析失败才走 ffprobe 兜底。
+	// span 上同时标 source 与 fallback，便于事后从 trace 区分「省下来的」和「兜底的」。
+	cSpan := StartSpan("trim.count_frames", "seg", trim.Index)
+	count, err := probeFrameCountFast(tmpOut)
+	fallback := ""
+	if count.Source != "go" {
+		fallback = count.Reason
+	}
+	cSpan.End("frames", count.Frames, "expected", keepFrames, "source", count.Source,
+		"fallback", fallback, "codec", count.Codec, "err", errStr(err))
+	if err != nil || count.Frames != keepFrames {
 		_ = os.Remove(tmpOut)
-		return "", fmt.Errorf("裁剪结果帧数校验失败: 期望 %d，实际 %d (%v)", keepFrames, gotFrames, err)
+		return "", fmt.Errorf("裁剪结果帧数校验失败: 期望 %d，实际 %d (来源 %s/%s, %v)",
+			keepFrames, count.Frames, count.Source, count.Codec, err)
 	}
 	if st, err := os.Stat(tmpOut); err != nil || st.Size() == 0 {
 		_ = os.Remove(tmpOut)
@@ -122,8 +148,12 @@ func (p *Parser) MaterializeSegmentTrim(trim SegmentTrim, cacheSubdir string) (s
 func probeTrimSource(path string) (vStart, aStart float64, hasAudio bool, fps float64, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-select_streams", "v:0",
-		"-show_entries", "stream=start_time,r_frame_rate,avg_frame_rate", "-of", "json", path).Output()
+	probeCmd, err := mediaCommand(ctx, "ffprobe", "-v", "error", "-select_streams", "v:0",
+		"-show_entries", "stream=start_time,r_frame_rate,avg_frame_rate", "-of", "json", path)
+	if err != nil {
+		return 0, 0, false, 0, err
+	}
+	out, err := probeCmd.Output()
 	if err != nil {
 		return 0, 0, false, 0, fmt.Errorf("ffprobe 视频失败: %v", err)
 	}
@@ -148,17 +178,23 @@ func probeTrimSource(path string) (vStart, aStart float64, hasAudio bool, fps fl
 	if fps <= 0 {
 		return 0, 0, false, 0, fmt.Errorf("无法确定源帧率")
 	}
-	aOut, aErr := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-select_streams", "a:0",
-		"-show_entries", "stream=start_time", "-of", "json", path).Output()
-	if aErr == nil {
-		var aj struct {
-			Streams []struct {
-				Start string `json:"start_time"`
-			} `json:"streams"`
+	aCmd, aCmdErr := mediaCommand(ctx, "ffprobe", "-v", "error", "-select_streams", "a:0",
+		"-show_entries", "stream=start_time", "-of", "json", path)
+	if aCmdErr == nil {
+		aOut, aErr := aCmd.Output()
+		if aErr != nil {
+			aOut = nil
 		}
-		if json.Unmarshal(aOut, &aj) == nil && len(aj.Streams) > 0 {
-			aStart, _ = strconv.ParseFloat(aj.Streams[0].Start, 64)
-			hasAudio = true
+		if aOut != nil {
+			var aj struct {
+				Streams []struct {
+					Start string `json:"start_time"`
+				} `json:"streams"`
+			}
+			if json.Unmarshal(aOut, &aj) == nil && len(aj.Streams) > 0 {
+				aStart, _ = strconv.ParseFloat(aj.Streams[0].Start, 64)
+				hasAudio = true
+			}
 		}
 	}
 	return vStart, aStart, hasAudio, fps, nil
@@ -167,8 +203,12 @@ func probeTrimSource(path string) (vStart, aStart float64, hasAudio bool, fps fl
 func probeFrameCount(path string) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-select_streams", "v:0",
-		"-count_frames", "-show_entries", "stream=nb_read_frames", "-of", "default=nw=1:nk=1", path).Output()
+	cmd, err := mediaCommand(ctx, "ffprobe", "-v", "error", "-select_streams", "v:0",
+		"-count_frames", "-show_entries", "stream=nb_read_frames", "-of", "default=nw=1:nk=1", path)
+	if err != nil {
+		return 0, err
+	}
+	out, err := cmd.Output()
 	if err != nil {
 		return 0, err
 	}

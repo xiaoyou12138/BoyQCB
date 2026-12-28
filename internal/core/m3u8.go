@@ -2,9 +2,11 @@ package core
 
 import (
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -41,6 +43,54 @@ func ResolvePlaylist(client *http.Client, masterURL, ua string, timeout time.Dur
 	return ResolvePlaylistOpt(client, masterURL, ua, timeout, "", "first", "")
 }
 
+// redirectHostMemo 记录「播放列表域名 → 重定向后的 CDN 域名」（仅同路径重定向）。
+// 实测 svip.xgplay17.com 会 302 到 svip17.dibgrt.com（同路径）：每个新链接都先付
+// 一次原域名往返（0.5–1s）才能拿到列表。记住映射后直接请求 CDN 域名，失败自动回落原链接。
+var (
+	redirectHostMu   sync.RWMutex
+	redirectHostMemo = map[string]string{}
+)
+
+func lookupRedirectHost(host string) string {
+	redirectHostMu.RLock()
+	defer redirectHostMu.RUnlock()
+	return redirectHostMemo[strings.ToLower(host)]
+}
+
+func rememberRedirectHost(from, to string) {
+	from, to = strings.ToLower(strings.TrimSpace(from)), strings.TrimSpace(to)
+	if from == "" || to == "" || from == strings.ToLower(to) {
+		return
+	}
+	redirectHostMu.Lock()
+	redirectHostMemo[from] = to
+	redirectHostMu.Unlock()
+}
+
+// fetchPlaylistWithMemo 先试「记住的 CDN 域名」（省掉一次 302 往返），失败再走原链接并学习映射。
+func fetchPlaylistWithMemo(client *http.Client, masterURL, ua string, timeout time.Duration) (string, string, error) {
+	u, uerr := url.Parse(masterURL)
+	if uerr == nil {
+		if th := lookupRedirectHost(u.Host); th != "" {
+			cand := *u
+			cand.Host = th
+			if c, fin, err := FetchWithFinalURL(client, cand.String(), ua, timeout); err == nil && len(c) > 0 {
+				return c, fin, nil
+			}
+		}
+	}
+	content, finalURL, err := FetchWithFinalURL(client, masterURL, ua, timeout)
+	if err != nil {
+		return "", finalURL, err
+	}
+	if uerr == nil {
+		if fu, e := url.Parse(finalURL); e == nil && !strings.EqualFold(u.Host, fu.Host) && u.Path == fu.Path {
+			rememberRedirectHost(u.Host, fu.Host)
+		}
+	}
+	return content, finalURL, nil
+}
+
 // ResolvePlaylistOpt 读取 index.m3u8 定位实际片段列表。
 //
 // mode 索引模式：
@@ -52,7 +102,9 @@ func ResolvePlaylist(client *http.Client, masterURL, ua string, timeout time.Dur
 func ResolvePlaylistOpt(client *http.Client, masterURL, ua string, timeout time.Duration,
 	mode, pick, fixedSub string) (*Playlist, error) {
 
-	content, finalURL, err := FetchWithFinalURL(client, masterURL, ua, timeout)
+	span := StartSpan("ResolvePlaylist", "url", masterURL, "mode", mode, "pick", pick)
+	defer func() { span.End() }()
+	content, finalURL, err := fetchPlaylistWithMemo(client, masterURL, ua, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -85,6 +137,7 @@ func ResolvePlaylistOpt(client *http.Client, masterURL, ua string, timeout time.
 	sc, finalSub, err := FetchWithFinalURL(client, sub, ua, timeout)
 	if err != nil {
 		// 子索引抓取失败时回退到单级，避免整链失败
+		span.Attr("sub_fallback", true)
 		return single(content), nil
 	}
 	// 多级下钻：部分站点的子索引仍是主索引（最多再下钻 2 层）
@@ -101,6 +154,17 @@ func ResolvePlaylistOpt(client *http.Client, masterURL, ua string, timeout time.
 		depth++
 	}
 
+	// ParseSegmentsRaw 有实际成本（0.2ms/次，144KB 索引），账本关闭时不能白跑一遍。
+	// 先算到变量里，再交给 Attr —— 避免把有成本的调用写进 Span 的属性实参
+	// （实参会无条件求值，见 trace_off_test.go 的 TestSpanArgsDoNotDoIO）。
+	segCount := -1
+	if TraceActive() {
+		segCount = len(ParseSegmentsRaw(sc))
+	}
+	if segCount >= 0 {
+		span.Attr("segs", segCount)
+	}
+	span.Attr("depth", depth)
 	return &Playlist{
 		URL: finalSub, Base: DirOf(finalSub), Content: sc,
 		Master: true, IsSingle: false, Streams: streams, Picked: &picked,

@@ -261,6 +261,12 @@ func (s *Server) serveCacheFiles() http.Handler {
 			writeJSON(w, http.StatusForbidden, map[string]interface{}{"code": 403, "msg": "禁止列目录"})
 			return
 		}
+		// 冷请求的净化列表在后台准备（段内定界需要下载/解码插播位片段）：
+		// 文件尚未落盘时等待就绪（上限 20s），准备好后照常由文件服务返回；
+		// 准备失败或超时则按原逻辑返回 404。
+		if _, err := os.Stat(full); err != nil && strings.HasSuffix(rel, ".m3u8") {
+			core.WaitCleanPrep(rel, 20*time.Second)
+		}
 		inner.ServeHTTP(w, r)
 	})
 }
@@ -391,6 +397,8 @@ func (s *Server) adminAPI(w http.ResponseWriter, r *http.Request) {
 		s.requireAuth(s.handleTestSegment)(w, r)
 	case sub == "/test/cuts":
 		s.requireAuth(s.handleTestCuts)(w, r)
+	case sub == "/system/install-ffmpeg":
+		s.requireAuth(s.handleInstallFFmpeg)(w, r)
 	case sub == "/test/ts":
 		s.requireAuth(s.handleTestTS)(w, r)
 	case sub == "/test/marks":

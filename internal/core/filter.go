@@ -94,10 +94,13 @@ func BuildClean(lines []string, segs []Segment, hits [][2]int, baseURL string) (
 
 // FindAdsMulti 按多组指纹依次匹配并合并结果，用于同一站点存在多种广告形态的场景
 // （部分资源站每处广告的首尾时长都不同，单一指纹只能命中一处）。
+//
+// 单元素指纹（len==1）不参与整段判定：它只表示「某一段约 x 秒」，而正片里同样长度的段很常见
+// （真实案例 52234：7 个 4.64–4.72s 段里 6 个是正片）。把它当整段判据会成片误删。
 func FindAdsMulti(segs []Segment, fps [][]float64, tol float64) [][2]int {
 	all := [][2]int{}
 	for _, fp := range fps {
-		if len(fp) == 0 {
+		if len(fp) < 2 {
 			continue
 		}
 		all = append(all, FindAds(segs, fp, tol)...)
@@ -251,7 +254,7 @@ func countFPMatches(segs []Segment, fp []float64, tol float64) int {
 func FindAdsMultiBoundary(segs []Segment, fps [][]float64, tol float64) [][2]int {
 	all := [][2]int{}
 	for _, fp := range fps {
-		if len(fp) == 0 {
+		if len(fp) < 2 {
 			continue
 		}
 		if countFPMatches(segs, fp, tol) < 3 {
@@ -261,6 +264,16 @@ func FindAdsMultiBoundary(segs []Segment, fps [][]float64, tol float64) [][2]int
 		}
 	}
 	return MergeHits(all)
+}
+
+// HasSingleFingerprint 判断指纹组里是否有「单段指纹」（长度 1）。学习端用它挡住误学。
+func HasSingleFingerprint(fps [][]float64) bool {
+	for _, fp := range fps {
+		if len(fp) == 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // ApplyKeepProtect 用「保护指纹（正片指纹）」撤销命中区间：

@@ -10,25 +10,40 @@ import (
 	"strings"
 )
 
-// CacheKeyForSite 为启用段内模板的站点生成带配置指纹的缓存键。
-// 站点规则（尤其模板列表）改变后缓存自然失效，不再返回旧规则生成的净化列表。
-// 没有模板的站点继续使用旧的链接 MD5 键，保持既有缓存兼容。
+// CacheKeyForSite 为启用段内模板、或使用 cueblock 段内定界的站点生成带配置指纹的缓存键。
+// 站点规则（尤其模板列表 / cue 配置 / 定界算法版本）改变后缓存自然失效，
+// 不再返回旧规则生成的净化列表（否则升级后仍会拿到上一版裁错正片的旧列表）。
+// 其他站点继续使用旧的链接 MD5 键，保持既有缓存兼容。
 func CacheKeyForSite(link string, site *Site) string {
-	if site == nil || len(site.AdTemplates) == 0 {
+	if site == nil {
+		return CacheKey(link)
+	}
+	cueblock := strings.EqualFold(site.EffDetectMode(), "cueblock")
+	if len(site.AdTemplates) == 0 && !cueblock {
 		return CacheKey(link)
 	}
 	// 只取会影响段内检测/净化的字段，避免仅改备注就使整片缓存失效。
 	cfg := struct {
-		ID           string
-		CacheSubdir  string
-		DetectMode   string
-		Fingerprints [][]float64
-		Keep         [][]float64
-		AdsHashes    []HashGroup
-		AdTemplates  []AdTemplate
-	}{site.ID, site.CacheSubdir, site.DetectMode, site.AdsFPList(), site.KeepFPList(), site.AdsHashes, site.AdTemplates}
+		ID              string
+		CacheSubdir     string
+		DetectMode      string
+		Fingerprints    [][]float64
+		Keep            [][]float64
+		AdsHashes       []HashGroup
+		AdTemplates     []AdTemplate
+		CueSeconds      []float64
+		CueWindow       float64
+		CueMaxBlockSec  float64
+		CueMaxBlockSegs int
+	}{site.ID, site.CacheSubdir, site.DetectMode, site.AdsFPList(), site.KeepFPList(), site.AdsHashes,
+		site.AdTemplates, site.CueSeconds, site.CueWindow, site.CueMaxBlockSec, site.CueMaxBlockSegs}
 	b, _ := json.Marshal(cfg)
-	sum := md5.Sum([]byte(link + "|" + string(b) + "|" + RangeCleanVersion))
+	ver := RangeCleanVersion
+	if cueblock {
+		// cueblock 的段内定界算法版本必须参与键：换了规则就应重算，不能复用旧列表。
+		ver += "|" + CueSelfSupVersion
+	}
+	sum := md5.Sum([]byte(link + "|" + string(b) + "|" + ver))
 	return hex.EncodeToString(sum[:]) + ".m3u8"
 }
 

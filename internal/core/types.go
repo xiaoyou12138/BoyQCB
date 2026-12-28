@@ -7,7 +7,7 @@ import (
 )
 
 // 版本号
-const Version = "1.3.3-rc.2"
+const Version = "1.3.3-rc.7-cue-lib"
 
 // Settings 全局运行配置（对应 PHP rules.php 中的各全局量）
 type Settings struct {
@@ -75,9 +75,48 @@ type Site struct {
 	FixedSub         string       `json:"fixed_sub,omitempty"`    // 固定子路径（index_mode=fixed 时生效）
 	ProxyURL         string       `json:"proxy_url,omitempty"`    // 站点级出网代理（覆盖全局；填 - 或 direct 表示强制直连）
 	AdTemplates      []AdTemplate `json:"ad_templates,omitempty"` // 段内广告视觉模板（人工标记区间学习产物）
-	Enabled          bool         `json:"enabled"`                // 启用/禁用
-	Sort             int          `json:"sort"`                   // 排序码
-	Remark           string       `json:"remark"`                 // 备注
+	// RangeGateK 块级码率闸门系数：0/缺省 = 关闭（默认）；只接受 0.4–0.8。
+	// 开启后「块码率 < K×本片正片码率中位」的候选块不抓取、不解码，
+	// 跳过记录写进 scans/*.json 的 gate_skips 与 trace 的 range.block(gate_skip=true)。回滚=改回 0。
+	RangeGateK float64 `json:"range_gate_k,omitempty"`
+	// RangeBlockPolicy 短块命中广告后的处理策略：
+	//   ""/"trim" = 只裁掉广告区间（精确；但模板覆盖不全时该块会残留部分广告）
+	//   "drop"    = 命中即整块删除（保证看不到广告，代价是该块里的正片一起没了）
+	// 适用于「广告与正片烤进同一段、且素材逐片轮换」的源站（实测 xgplay17）。
+	RangeBlockPolicy string `json:"range_block_policy,omitempty"`
+	// ---- 插播时段（cue）规则：detect_mode=cueblock 时生效 ----
+	// CueSeconds 广告固定插播位（相对该集开头的秒数，如 600 / 1820）。
+	// 实测这些位置逐片稳定，而广告块的起止秒会逐片漂移，所以只能锁定「插播位」而不是「起止秒」。
+	CueSeconds []float64 `json:"cue_seconds,omitempty"`
+	// CueWindow cue 没有落在任何块内时，允许「块起点≈cue」的容差（秒），默认 8。
+	CueWindow float64 `json:"cue_window,omitempty"`
+	// CueMaxBlockSec cue 块允许的最大总时长（秒），默认 35；超过则视为长正片块、该处不判广告。
+	CueMaxBlockSec float64 `json:"cue_max_block_sec,omitempty"`
+	// CueMaxBlockSegs cue 块允许的最大片数，默认 5。
+	CueMaxBlockSegs int `json:"cue_max_block_segs,omitempty"`
+	// CueTrimMode 插播位处理策略（detect_mode=cueblock 时生效）：
+	//   ""/"selfsup" = 跨插播位重复素材自监督（默认，推荐）：同一支广告会在两个插播位复投，
+	//                  只有被判为复投素材的帧才会被删/裁，其余一律保留（见 cue_selfsup.go）；
+	//   "block"      = 只做插播位粗定位，整块删除（快：不下载、不解码；但块里的正片会一起没）；
+	//   "off"        = 不处理插播位（原样保留，广告会留着）。
+	CueTrimMode string `json:"cue_trim_mode,omitempty"`
+	Enabled     bool   `json:"enabled"` // 启用/禁用
+	Sort        int    `json:"sort"`    // 排序码
+	Remark      string `json:"remark"`  // 备注
+}
+
+// EffCueTrimMode 返回插播位处理策略（缺省 selfsup）。
+func (s *Site) EffCueTrimMode() string {
+	if s == nil {
+		return "selfsup"
+	}
+	switch strings.ToLower(strings.TrimSpace(s.CueTrimMode)) {
+	case "off":
+		return "off"
+	case "block", "drop":
+		return "block"
+	}
+	return "selfsup"
 }
 
 // PrefixList 合并新旧字段，返回全部 URL 匹配前缀（去重、去空）

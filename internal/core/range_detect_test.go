@@ -64,6 +64,25 @@ func TestCacheKeyForSiteTracksTemplate(t *testing.T) {
 	}
 }
 
+// cueblock 站点的净化缓存键必须带 cue 配置与定界算法版本：
+// 否则升级到新定界规则后仍会命中上一版「裁掉正片」的旧净化列表。
+func TestCacheKeyForSiteTracksCueConfig(t *testing.T) {
+	site := &Site{ID: "xg", CacheSubdir: "XG", DetectMode: "cueblock",
+		CueSeconds: []float64{600, 1820}, CueWindow: 8, CueMaxBlockSec: 35, CueMaxBlockSegs: 5}
+	k0 := CacheKeyForSite("http://example/a.m3u8", site)
+	if k0 == CacheKey("http://example/a.m3u8") {
+		t.Fatalf("cueblock 站点不能沿用无指纹的旧缓存键")
+	}
+	site2 := *site
+	site2.CueSeconds = []float64{600, 1800}
+	if k1 := CacheKeyForSite("http://example/a.m3u8", &site2); k1 == k0 {
+		t.Fatalf("cue 配置变化必须使缓存失效")
+	}
+	if k2 := CacheKeyForSite("http://example/a.m3u8", site); k2 != k0 {
+		t.Fatalf("同一配置应稳定: %s != %s", k0, k2)
+	}
+}
+
 func TestRangeDetectionFailsClosedWhenBlockCannotBeRead(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unavailable", http.StatusBadGateway)

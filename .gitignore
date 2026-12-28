@@ -1,5 +1,6 @@
 # ---------- 编译产物 ----------
 *.exe
+*.exe~
 /output/*
 !/output/Linux部署说明.md
 *.zip
@@ -17,3 +18,17 @@ desktop.ini
 .DS_Store
 .idea/
 .vscode/
+
+# ---------- 本次调参的临时样本/截图 ----------
+/work/
+
+# ---------- 本地验证语料、实测录像与抽帧证据（体积大，不随仓库发布） ----------
+/benchdata/
+/docs/range-clean/bench/
+/docs/range-clean/evidence/
+/docs/range-clean/verify/
+
+# ---------- 内部交接/协作状态 ----------
+/.agent-teams/
+/PROJECT_STATE.md
+/PROJECT_STATE.NOTICE.md

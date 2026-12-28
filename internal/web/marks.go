@@ -127,9 +127,10 @@ func learnRanges(in []store.MarkRange) []core.LearnRange {
 // handleLearnSuggest 把标记归并成区间，产出候选时长指纹，并与站点现有指纹比对
 func (s *Server) handleLearnSuggest(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		SiteID string            `json:"site_id"`
-		Segs   []store.MarkSeg   `json:"segs"`
-		Ranges []store.MarkRange `json:"ranges"`
+		SiteID           string            `json:"site_id"`
+		Segs             []store.MarkSeg   `json:"segs"`
+		Ranges           []store.MarkRange `json:"ranges"`
+		BrowserTemplates []core.AdTemplate `json:"browser_templates"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	if len(body.Segs) == 0 && len(body.Ranges) == 0 {
@@ -166,8 +167,20 @@ func (s *Server) handleLearnSuggest(w http.ResponseWriter, r *http.Request) {
 	}
 	// 只有「用户判为广告」的区间才作为广告指纹候选
 	add, dup := [][]float64{}, [][]float64{}
+	// 单段指纹（只有 1 个时长）不能当整段广告判据：正片里同长度的段很常见
+	// （真实案例 52234：7 个 4.64–4.72s 段里 6 个是正片）。这里单独拦下并在界面说明，
+	// 避免用户「标一段 → 学出一个指纹 → 全片同长度正片被删」。
+	shortFP := []map[string]interface{}{}
 	for _, sp := range spans {
 		if sp.Kind != core.MarkAd {
+			continue
+		}
+		if len(sp.Durs) <= 1 {
+			shortFP = append(shortFP, map[string]interface{}{
+				"fp":     sp.Durs,
+				"span":   [2]int{sp.From, sp.To},
+				"reason": "只有 1 段时长的指纹不能当整段广告判据：正片里同长度的段很常见，用它匹配会误删成片正片。请改用「段内时间段模板」或「内容哈希」学习，或标完整的广告块。",
+			})
 			continue
 		}
 		if core.FingerprintExists(exist, sp.Durs, tol) {
@@ -246,8 +259,26 @@ func (s *Server) handleLearnSuggest(w http.ResponseWriter, r *http.Request) {
 	templates := []core.AdTemplate{}
 	templateFailures := []string{}
 	if len(body.Ranges) > 0 {
-		p := s.parser_()
-		templates, templateFailures = core.BuildTemplatesFromRanges(p.Client, p.UA, learnRanges(body.Ranges), p.Timeout)
+		if err := core.CheckMediaTools(); err != nil {
+			templateFailures = append(templateFailures, "服务端媒体工具不可用: "+err.Error())
+		} else {
+			p := s.parser_()
+			templates, templateFailures = core.BuildTemplatesFromRanges(p.Client, p.UA, learnRanges(body.Ranges), p.Timeout)
+		}
+		if len(templates) == 0 && len(body.BrowserTemplates) > 0 {
+			valid := []core.AdTemplate{}
+			for _, t := range body.BrowserTemplates {
+				if validAdTemplate(t) {
+					valid = append(valid, t)
+				} else {
+					templateFailures = append(templateFailures, "浏览器模板数据无效: "+t.ID)
+				}
+			}
+			if len(valid) > 0 {
+				templates = valid
+				templateFailures = append(templateFailures, "本次模板由浏览器画面采样生成（服务端 ffmpeg 不可用）")
+			}
+		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{"code": 200, "data": map[string]interface{}{
@@ -263,6 +294,7 @@ func (s *Server) handleLearnSuggest(w http.ResponseWriter, r *http.Request) {
 		"keep_fps":           keepAdd,
 		"keep_exist":         keeps,
 		"low_distinct":       lowDistinct,
+		"short_fps":          shortFP,
 		"tolerance":          tol,
 		"detect_mode":        siteDetectMode(cfg, body.SiteID),
 		"mode_raw":           rawMode,

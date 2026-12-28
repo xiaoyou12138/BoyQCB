@@ -178,6 +178,10 @@ func (s *Server) handleTestCuts(w http.ResponseWriter, r *http.Request) {
 		}})
 		return
 	}
+	if err := core.CheckMediaTools(); err != nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{"code": 500, "msg": err.Error()})
+		return
+	}
 	p := s.parser_()
 	raw, err := core.FetchTSBytes(p.Client, seg.URL, p.UA, 200<<20)
 	if err != nil {

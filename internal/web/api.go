@@ -24,7 +24,7 @@ func (s *Server) handleClean(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, detail := s.parser_().Clean(link, s.cacheBase(r))
+	resp, detail := s.parser_().CleanFast(link, s.cacheBase(r))
 	origin = resp.Origin
 	cacheURL = resp.URL
 

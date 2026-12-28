@@ -286,23 +286,107 @@ type parseOutcome struct {
 	templateDrops []int
 	cleanText     string
 	adsRemoved    int
+	scanPending   bool // 段内模板扫描已转入后台，本次先用旧整段结果快速返回
+}
+
+type parseOptions struct {
+	syncScan  bool   // 同步做模板扫描（测试页预览/人工等待时使用）
+	cacheBase string // 供后台扫描完成后重建净化缓存
 }
 
 // parse 执行核心解析（不写缓存）
 func (p *Parser) parse(link string, site *Site) (*parseOutcome, error) {
+	return p.parseWithOptions(link, site, parseOptions{})
+}
+
+func (p *Parser) parseWithOptions(link string, site *Site, opt parseOptions) (*parseOutcome, error) {
+	stageAll := StartSpan("parse.total", "link", link)
+	defer func() { stageAll.End() }()
 	pl, err := ResolvePlaylistOpt(p.Client, link, p.UA, p.Timeout, site.EffIndexMode(), site.StreamPick, site.FixedSub)
 	if err != nil {
 		return nil, fmt.Errorf("解析失败")
 	}
-	content, err := Fetch(p.Client, pl.URL, p.UA, p.Timeout)
-	if err != nil {
-		return nil, fmt.Errorf("解析失败")
+	// 直接复用 ResolvePlaylistOpt 读回的正文：pl.URL 是跟随重定向后的最终地址，
+	// pl.Content 就是该地址这一次请求的完整正文，二者同源（single / 主索引+子索引 /
+	// fixed 子路径 / 子索引抓取失败回退 四条分支都在 m3u8.go 里成对赋值）。
+	// 原先再按 pl.URL 抓一遍属于纯重复往返：同一个 URL 再下载一次（片源 A 单次 144774B，
+	// 实测 0.6–1.9s），解析、渲染与扫描键还会落在「另一次请求」的正文上。
+	// 保守处理：Content 为空（将来 ResolvePlaylist 变体没填 / 源站返回 0 字节）时回退直抓，
+	// 不会因为字段缺省而解析出空列表。
+	plSpan := StartSpan("parse.playlist", "url", pl.URL)
+	content := pl.Content
+	if strings.TrimSpace(content) == "" {
+		plSpan.Attr("fallback_fetch", true)
+		content, err = Fetch(p.Client, pl.URL, p.UA, p.Timeout)
+		if err != nil {
+			plSpan.End("err", err.Error())
+			return nil, fmt.Errorf("解析失败")
+		}
+	} else {
+		plSpan.Attr("reused", true)
 	}
+	plSpan.End("bytes", len(content))
 	segs, lines := ParseSegments(content)
+	StartSpan("parse.segments", "segs", len(segs)).End()
 
 	// 广告检测：结构型模式（sequence/blockcut/shortblock/slicebatch）跑主检测后，
 	// 时长指纹与内容哈希作为补充判据参与合并；纯指纹/哈希模式沿用原有主流程。
+	detSpan := StartSpan("parse.detectAds", "mode", site.EffDetectMode())
 	hits := p.detectAds(segs, site, pl.Base)
+	detSpan.End("hits", len(hits))
+
+	// cueblock 段内定界（规则见 cue_selfsup.go）：
+	//   - 站点配了段内视觉模板时以模板为准（模板能精确到帧，且可跨片复用），这里不猜；
+	//   - 没有模板时用「跨插播位重复投放的素材」定位广告：只有被证明在两个插播位里
+	//     重复出现的帧才会被删/裁，其余一律保留 → 结构上保证不会删掉正片；
+	//   - 证据不足（拿不到段/解码失败）时整块原样保留，绝不退回「整块删除」。
+	cueTrims := map[int]SegmentTrim{}
+	var cueDrops []int
+	cueMode := site.EffCueTrimMode()
+	isCueBlock := strings.EqualFold(site.EffDetectMode(), "cueblock") && len(hits) > 0
+	// off：站点明确关闭插播位处理 → 粗命中也不生效，原样保留（广告会留着）
+	if isCueBlock && cueMode == "off" {
+		hits = nil
+	}
+	// selfsup：段内自监督定界（默认）；block：保留粗定位的整块删除（快，但块内正片一起没）
+	if isCueBlock && cueMode == "selfsup" && len(site.AdTemplates) == 0 {
+		cSpan := StartSpan("cue.selfsup", "pods", len(hits))
+		cueKey := cueTrimKey(link, content, site)
+		rec := p.loadCueTrimRecord(site.CacheSubdir, cueKey)
+		if rec == nil {
+			rec = &CueTrimRecord{Version: CueSelfSupVersion, Link: link}
+			res := p.refineCuePodsEx(segs, hits, pl.Base, site.CacheSubdir)
+			plan := &CueTrimPlan{Version: CueSelfSupVersion, Trims: map[int]SegmentTrim{}, Completed: true}
+			if res != nil {
+				plan.Trims = res.Trims
+				plan.Drops = res.Drops
+				plan.Hits = res.Hits
+				plan.Warnings = res.Warnings
+				plan.AdFrac = res.AdFrac
+				plan.Compared = res.Compared
+			}
+			rec.Plans = []*CueTrimPlan{plan}
+			p.saveCueTrimRecord(site.CacheSubdir, cueKey, rec)
+		} else {
+			cSpan.Attr("cache_hit", true)
+		}
+		// 粗定位的整块命中一律丢弃：块里的正片与广告已由上面的定界精确区分。
+		hits = nil
+		for _, plan := range rec.Plans {
+			if plan == nil || !plan.Completed {
+				continue
+			}
+			for idx, tr := range plan.Trims {
+				cueTrims[idx] = tr
+			}
+			for _, idx := range plan.Drops {
+				cueDrops = append(cueDrops, idx)
+				hits = append(hits, [2]int{idx, idx})
+			}
+		}
+		hits = MergeHits(hits)
+		cSpan.End("trims", len(cueTrims), "drops", len(cueDrops))
+	}
 
 	// 段内模板：先定位到精确的广告区间，再与整段检测结果合并。
 	// 模板命中过的块优先采用段内结果，旧的整段粗命中（常见于按 13.1s 整段学习）
@@ -311,7 +395,82 @@ func (p *Parser) parse(link string, site *Site) (*parseOutcome, error) {
 	var rangeHits []SegmentRange
 	var templateIDs []string
 	var templateDrops []int
-	if rr := p.detectRangeAds(segs, site, pl.Base); rr != nil {
+	scanPending := false
+	var rr *RangeDetectResult
+	if len(site.AdTemplates) > 0 {
+		scanKey := rangeScanKey(link, content, site)
+		if rec, ok := p.loadRangeScan(site.CacheSubdir, scanKey); ok {
+			StartSpan("range.scanCacheHit").End("trims", len(rec.Trims))
+			rr = rec.toResult()
+		} else if opt.syncScan {
+			sc := StartSpan("range.scanSync", "segs", len(segs))
+			// 先试一次「零下载预筛」：命中就当场给精确结果；不命中再决定要不要同步全扫。
+			fastRR, fastHandled := p.detectRangeAdsFast(segs, site, pl.Base)
+			switch {
+			case fastHandled:
+				rr = fastRR
+				trims := 0
+				if rr != nil {
+					trims = len(rr.Trims)
+				}
+				sc.End("trims", trims, "mode", "prefilter")
+				p.saveRangeScanResult(site.CacheSubdir, link, scanKey, rr)
+			default:
+				// 估算下载量：xgplay17 这类「2 个候选块 38MB」的片源，同步扫要一分钟，
+				// 页面不该陪着转圈——直接转后台，页面先拿到「后台识别中」。
+				est := p.estimateRangeScanBytes(segs, shortDiscBlocks(segs, rangeMaxBlockSec), pl.Base)
+				if est > previewScanMaxBytes {
+					sc.End("skip", "big_download", "est_bytes", est)
+					StartSpan("range.enqueue").End("segs", len(segs), "reason", "big_download")
+					p.enqueueRangeScan(link, site, pl.Base, opt.cacheBase, scanKey, segs)
+					scanPending = true
+					break
+				}
+				// 小规模才同步扫，并且仍受预算约束（超时给部分结果、其余转后台）。
+				rr = p.detectRangeAdsBudget(segs, site, pl.Base, previewScanBudget)
+				trims := 0
+				if rr != nil {
+					trims = len(rr.Trims)
+				}
+				incomplete := rr != nil && rr.Incomplete
+				sc.End("trims", trims, "incomplete", incomplete, "est_bytes", est)
+				if incomplete {
+					StartSpan("range.enqueue").End("segs", len(segs), "reason", "budget")
+					p.enqueueRangeScan(link, site, pl.Base, opt.cacheBase, scanKey, segs)
+					scanPending = true
+				} else {
+					p.saveRangeScanResult(site.CacheSubdir, link, scanKey, rr)
+				}
+			}
+		} else {
+			// 大量短块先用重复内容 HEAD 预筛：若候选块真实命中模板，首次请求就能返回精确结果。
+			// 没有可靠候选/未命中时仍走后台全量扫描，不让整片逐块解码堵住 /api/clean。
+			fastSpan := StartSpan("range.scanFast", "segs", len(segs))
+			fastRR, handled := (*RangeDetectResult)(nil), false
+			// 后台已在扫同一个键时不再重复跑同步预筛（否则每次请求都白等 ~1s）。
+			if !rangeScanPending(scanKey) {
+				fastRR, handled = p.detectRangeAdsFast(segs, site, pl.Base)
+			} else {
+				fastSpan.Attr("skipped_pending", true)
+			}
+			if handled {
+				rr = fastRR
+				trimCount := 0
+				if rr != nil {
+					trimCount = len(rr.Trims)
+				}
+				fastSpan.End("handled", true, "trims", trimCount)
+				p.saveRangeScanResult(site.CacheSubdir, link, scanKey, rr)
+			} else {
+				fastSpan.End("handled", false)
+				// 不在同步请求里下载/解码整块 TS：先用旧整段结果快速返回，后台扫描完成后再升级缓存。
+				StartSpan("range.enqueue").End("segs", len(segs))
+				p.enqueueRangeScan(link, site, pl.Base, opt.cacheBase, scanKey, segs)
+				scanPending = true
+			}
+		}
+	}
+	if rr != nil {
 		trims = rr.Trims
 		if trims == nil {
 			trims = map[int]SegmentTrim{}
@@ -359,11 +518,22 @@ func (p *Parser) parse(link string, site *Site) (*parseOutcome, error) {
 			return rangeHits[i].Start < rangeHits[j].Start
 		})
 	}
+	// cueblock 的段内裁剪并入最终裁剪表（与模板命中互不重叠：cueblock 站点没有模板）。
+	if len(cueTrims) > 0 {
+		if trims == nil {
+			trims = map[int]SegmentTrim{}
+		}
+		for idx, tr := range cueTrims {
+			trims[idx] = tr
+		}
+	}
 
 	cleanText, adsRemoved := RenderCleanM3U8(lines, segs, hits, trims, pl.Base, "")
+	StartSpan("parse.render").End("removed", adsRemoved, "trims", len(trims))
 	return &parseOutcome{
 		pl: pl, segs: segs, lines: lines, hits: hits, trims: trims, rangeHits: rangeHits,
 		templateIDs: templateIDs, templateDrops: templateDrops, cleanText: cleanText, adsRemoved: adsRemoved,
+		scanPending: scanPending,
 	}, nil
 }
 
@@ -371,7 +541,7 @@ func (p *Parser) parse(link string, site *Site) (*parseOutcome, error) {
 // 导致「测试页标记学习写入的指纹不生效」。现统一在结构检测后补跑指纹/哈希。
 func isStructuralMode(mode string) bool {
 	switch mode {
-	case "auto", "sequence", "blockcut", "shortblock", "slicebatch", "discpair":
+	case "auto", "sequence", "blockcut", "shortblock", "slicebatch", "discpair", "cueblock":
 		return true
 	}
 	return false
@@ -413,6 +583,11 @@ func (p *Parser) detectAds(segs []Segment, site *Site, base string) [][2]int {
 		// 适用：正片均匀切片且分卷频繁插单 DISC 的源站，广告块统一双 DISC 包裹、
 		// 块内时长偏离众数；正片分卷虽也双 DISC 但全众数时长，不会被误删
 		hits = FindAdsByDiscPair(segs)
+	case "cueblock":
+		// 判据：广告固定插在若干 cue 时点（约 10/30 分钟），插播段自成短 DISCONTINUITY 块
+		// （见 cueblock.go）。只看时长 + DISCONTINUITY，不下载、不解码、不依赖 ffmpeg，
+		// 用于「广告起止秒逐片漂移、时长指纹/段内模板都学不住」的源站（svip.xgplay 系列）
+		hits = FindAdsByCueBlock(segs, site.CueSeconds, site.CueWindow, site.CueMaxBlockSec, site.CueMaxBlockSegs)
 	default:
 		// 未显式配置 / fingerprint / hash / both：指纹 + 哈希主流程（保持既有行为）
 		return p.finishDetect(segs, site, p.detectByFingerprintAndHash(segs, site, base, mode), base, mode)
@@ -467,7 +642,10 @@ func (p *Parser) detectByFingerprintAndHash(segs []Segment, site *Site, base, mo
 		site.ParseType == "" || site.ParseType == "duration" || site.ParseType == "both"
 	if useDur {
 		if fps := site.AdsFPList(); len(fps) > 0 {
-			hits = FindAdsMulti(segs, fps, p.tolerance())
+			// 走「带边界确认」的匹配：只在广告块边界（时长突变 / 流末尾）或指纹与正片不同构时
+			// 才接受命中。旧的无条件滑动会把同长度的正片段全部删掉（52234 案例：单段指纹 [4.67]
+			// 命中 7 段，其中 6 段是正片）。
+			hits = FindAdsMultiBoundary(segs, fps, p.tolerance())
 		}
 	}
 
@@ -638,28 +816,14 @@ func (p *Parser) Clean(link, cacheBase string) (*Res, *ParseDetail) {
 	cacheURL := p.Cache.URL(subdir, key, cacheBase)
 
 	// 写入净化列表：段内裁剪的 TS 由 /api/clean/ts 按需生成并缓存。
-	// 计划 sidecar 必须先于 m3u8 落盘，否则客户端可能拿到没有裁剪规则的列表。
 	writeOutcome := func(oc *parseOutcome) error {
-		if len(oc.trims) > 0 {
-			keyBase := strings.TrimSuffix(key, ".m3u8")
-			rootBase := strings.TrimSuffix(cacheBase, "/cache")
-			prefix := rootBase + "/api/clean/ts?sub=" + url.QueryEscape(subdir) + "&k=" + url.QueryEscape(keyBase) + "&i="
-			oc.cleanText, _ = RenderCleanM3U8(oc.lines, oc.segs, oc.hits, oc.trims, oc.pl.Base, prefix)
-			plan := &CleanPlan{
-				Version: RangeCleanVersion, SiteID: site.ID, Link: link, SubURL: oc.pl.URL, CacheSubdir: subdir,
-				Trims: oc.trims, Drops: oc.templateDrops, RangeHits: oc.rangeHits, TemplateIDs: oc.templateIDs,
-			}
-			if err := p.Cache.WriteCleanPlan(subdir, key, plan); err != nil {
-				return fmt.Errorf("写入段内裁剪计划失败")
-			}
-		}
-		return p.Cache.Write(subdir, key, oc.cleanText)
+		return p.writeCleanOutcome(oc, site, link, cacheBase, key, subdir)
 	}
 
 	// 直链播放（parse_type=direct）：解析并检测广告，但命中 0 段广告时直接回源站地址，
 	// 不读不写本地缓存——没有插播广告的片源无需再造一份净化副本
 	if site.IsDirect() {
-		oc, err := p.parse(link, site)
+		oc, err := p.parseWithOptions(link, site, parseOptions{cacheBase: cacheBase})
 		if err != nil {
 			return &Res{Code: 404, Msg: err.Error()}, nil
 		}
@@ -685,11 +849,16 @@ func (p *Parser) Clean(link, cacheBase string) (*Res, *ParseDetail) {
 
 	// 命中有效缓存
 	if ok, mt := p.Cache.Hit(subdir, key); ok && time.Since(mt) < p.Cache.TTL {
+		// 有模板的站点：命中缓存时仍可能是一份「异步扫描前」的旧列表（里面广告还在）。
+		// 这里不阻塞请求，只在后台确认「这个链接到底有没有扫描记录」，没有就重算一次并原子覆盖。
+		if len(site.AdTemplates) > 0 {
+			p.refreshStaleCleanAsync(link, cacheBase, site, key, subdir)
+		}
 		return &Res{Code: 200, Msg: "解析成功", Origin: SiteOrigin(site), Link: link, URL: cacheURL, Time: resTime(start)},
 			&ParseDetail{Site: site, FromCache: true}
 	}
 
-	oc, err := p.parse(link, site)
+	oc, err := p.parseWithOptions(link, site, parseOptions{cacheBase: cacheBase})
 	if err != nil {
 		return &Res{Code: 404, Msg: err.Error()}, nil
 	}
@@ -699,10 +868,79 @@ func (p *Parser) Clean(link, cacheBase string) (*Res, *ParseDetail) {
 		return &Res{Code: 500, Msg: err.Error()}, nil
 	}
 
-	return &Res{Code: 200, Msg: "解析成功", Origin: SiteOrigin(site), Link: link, URL: cacheURL, Time: resTime(start)},
+	msg := "解析成功"
+	if oc.scanPending {
+		msg = "解析成功（段内广告后台识别中，稍后刷新即为精确版）"
+	}
+	return &Res{Code: 200, Msg: msg, Origin: SiteOrigin(site), Link: link, URL: cacheURL, Time: resTime(start)},
 		&ParseDetail{Site: site, Hits: oc.hits, CleanText: oc.cleanText,
 			TotalSegs: len(oc.segs), KeptSegs: len(oc.segs) - oc.adsRemoved, AdsSegs: oc.adsRemoved,
 			SubURL: oc.pl.URL, BaseURL: oc.pl.Base}
+}
+
+// writeCleanOutcome 把一次解析结果落成净化列表（必要时先写裁剪计划 sidecar）。
+// 计划必须先于 m3u8 落盘，否则客户端可能拿到没有裁剪规则的列表。
+func (p *Parser) writeCleanOutcome(oc *parseOutcome, site *Site, link, cacheBase, key, subdir string) error {
+	if oc == nil {
+		return fmt.Errorf("解析结果为空")
+	}
+	if len(oc.trims) > 0 {
+		keyBase := strings.TrimSuffix(key, ".m3u8")
+		rootBase := strings.TrimSuffix(cacheBase, "/cache")
+		prefix := rootBase + "/api/clean/ts?sub=" + url.QueryEscape(subdir) + "&k=" + url.QueryEscape(keyBase) + "&i="
+		oc.cleanText, _ = RenderCleanM3U8(oc.lines, oc.segs, oc.hits, oc.trims, oc.pl.Base, prefix)
+		plan := &CleanPlan{
+			Version: RangeCleanVersion, SiteID: site.ID, Link: link, SubURL: oc.pl.URL, CacheSubdir: subdir,
+			Trims: oc.trims, Drops: oc.templateDrops, RangeHits: oc.rangeHits, TemplateIDs: oc.templateIDs,
+		}
+		if err := p.Cache.WriteCleanPlan(subdir, key, plan); err != nil {
+			return fmt.Errorf("写入段内裁剪计划失败")
+		}
+	}
+	return p.Cache.Write(subdir, key, oc.cleanText)
+}
+
+var (
+	staleRefreshMu  sync.Mutex
+	staleRefreshing = map[string]bool{}
+)
+
+// refreshStaleCleanAsync 在后台确认「这份净化缓存对应的链接有没有扫描记录」：
+// 没有（说明它是异步扫描之前写出的旧列表，段内广告还没去掉）就重算一次并原子覆盖。
+// 每个缓存键同时只允许一个后台刷新，避免并发请求打出多个重复解析。
+func (p *Parser) refreshStaleCleanAsync(link, cacheBase string, site *Site, key, subdir string) {
+	if p == nil || site == nil || p.Cache == nil {
+		return
+	}
+	guard := subdir + "/" + key
+	staleRefreshMu.Lock()
+	if staleRefreshing[guard] {
+		staleRefreshMu.Unlock()
+		return
+	}
+	staleRefreshing[guard] = true
+	staleRefreshMu.Unlock()
+	go func() {
+		defer func() {
+			staleRefreshMu.Lock()
+			delete(staleRefreshing, guard)
+			staleRefreshMu.Unlock()
+		}()
+		if p.hasRangeScanForLink(subdir, link) {
+			return
+		}
+		sp := StartSpan("range.staleRefresh", "subdir", subdir)
+		oc, err := p.parseWithOptions(link, site, parseOptions{cacheBase: cacheBase})
+		if err != nil {
+			sp.End("err", err.Error())
+			return
+		}
+		if err := p.writeCleanOutcome(oc, site, link, cacheBase, key, subdir); err != nil {
+			sp.End("err", err.Error())
+			return
+		}
+		sp.End("pending", oc.scanPending)
+	}()
 }
 
 // PreviewResult M3U8 测试页返回结构
@@ -748,7 +986,7 @@ func (p *Parser) Preview(link, siteID string) *PreviewResult {
 		return res
 	}
 
-	oc, err := p.parse(link, site)
+	oc, err := p.parseWithOptions(link, site, parseOptions{syncScan: true})
 	if err != nil {
 		res.Msg = err.Error()
 		res.ElapsedMs = time.Since(start).Milliseconds()

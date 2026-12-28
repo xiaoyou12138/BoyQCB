@@ -1240,7 +1240,14 @@ function cleanTypeName(v) {
                 <tr>
                   <td>${s.sort || 0}</td>
                   <td><strong>${esc(s.name)}</strong></td>
-                  <td><span class="badge on">${esc(s.detect_mode || 'sequence')}</span> <span class="badge">${esc(s.parse_type || 'both')}</span></td>
+                  <td><span class="badge on">${esc(s.detect_mode || 'sequence')}</span> <span class="badge">${esc(s.parse_type || 'both')}</span>${
+                    (s.detect_mode === 'cueblock')
+                      ? ((s.cue_trim_mode === 'off')
+                          ? ' <span class="badge">段内定界:关闭</span>'
+                          : ((s.cue_trim_mode === 'block')
+                              ? ' <span class="badge">段内定界:整块删</span>'
+                              : ' <span class="badge on">段内定界:自监督</span>'))
+                      : ''}</td>
                   <td title="${esc(s.url_prefix || '')}${s.url_regex ? ' / ' + esc(s.url_regex) : ''}">${esc(prefixFmt(s))}</td>
                   <td title="${esc(s.proxy_url || '')}">${s.proxy_url ? (s.proxy_url === '-' ? '<span class="badge">直连</span>' : '<span class="badge on">已配置</span>') : '<span style="color:var(--muted)">全局</span>'}</td>
                   <td><span class="fp-tags">${(() => {
@@ -1342,11 +1349,24 @@ function cleanTypeName(v) {
   }
 
   /* ----- 站点弹窗 ----- */
+  // cue 规则参数只对 cueblock 生效：其它检测方式隐藏这四项，避免界面误导
+  function syncCueFields() {
+    const show = $('#f-detectmode').value === 'cueblock';
+    $$('.cue-field').forEach(el => el.classList.toggle('hidden', !show));
+  }
+
   function openSiteModal(site) {
     $('#siteModalTitle').textContent = site ? '编辑站点：' + site.name : '新增站点';
     $('#f-name').value = site ? (site.name || '') : '';
     $('#f-parsetype').value = site ? (site.parse_type || 'both') : 'both';
     $('#f-detectmode').value = site ? (site.detect_mode || 'sequence') : 'sequence';
+    // 插播位段内定界：cueblock 站点默认「跨插播位重复素材自监督」
+    $('#f-cuetrim').value = site ? (site.cue_trim_mode || 'selfsup') : 'selfsup';
+    // 插播位规则参数（cueblock 专用）：逐项回显，避免编辑保存时丢规则
+    $('#f-cuesecs').value = site && Array.isArray(site.cue_seconds) ? site.cue_seconds.join(',') : '';
+    $('#f-cuewindow').value = site && Number(site.cue_window) > 0 ? site.cue_window : 8;
+    $('#f-cuemaxsec').value = site && Number(site.cue_max_block_sec) > 0 ? site.cue_max_block_sec : 35;
+    $('#f-cuemaxsegs').value = site && Number(site.cue_max_block_segs) > 0 ? site.cue_max_block_segs : 5;
     // 匹配前缀 / 匹配正则：均可多个，合并新旧字段（url_prefixes 数组 + 旧单值 url_prefix）
     fillListRows('#urlPrefixRows', listVals(site && site.url_prefixes, site && site.url_prefix), '如 vip.dytt（主机名前缀）', 'ipt-pre');
     fillListRows('#urlRegexRows', listVals(site && site.url_regexes, site && site.url_regex), '如 lz-cdn\\d*（默认只匹配主机名；以 ^ 开头或含 :// 才匹配整条 URL）', 'ipt-rgx');
@@ -1384,6 +1404,7 @@ function cleanTypeName(v) {
     const rows = $('#regexRows'); rows.innerHTML = '';
     const list = (site && Array.isArray(site.filter_regex)) ? site.filter_regex.slice() : [];
     (list.length ? list : ['']).forEach(re => addRegexRow(re));
+    syncCueFields();
     window._editingSite = site || null;
     $('#siteModal').classList.remove('hidden');
   }
@@ -1444,11 +1465,44 @@ function cleanTypeName(v) {
     const regexes = readListRows('#regexRows', 'ipt-flt');
     const prefixes = readListRows('#urlPrefixRows', 'ipt-pre');
     const urlRegexes = readListRows('#urlRegexRows', 'ipt-rgx');
+    const detectMode = $('#f-detectmode').value;
+    // 插播位规则参数（仅 cueblock 表单携带）：非法输入直接拦下，绝不静默保存成空规则；
+    // 非 cueblock 站点不发送这几个字段，由后端在 PUT 时沿用旧值，避免打扰其它站配置
+    const cueRule = {};
+    if (detectMode === 'cueblock') {
+      const cueTokens = $('#f-cuesecs').value.split(/[\s,，、]+/).map(x => x.trim()).filter(Boolean);
+      const cueSeconds = [];
+      for (const tok of cueTokens) {
+        const n = Number(tok);
+        if (!isFinite(n) || n < 0) {
+          $('#siteErr').textContent = '插播位时段格式不正确（应为非负秒数，逗号分隔）：' + tok;
+          return;
+        }
+        if (!cueSeconds.some(v => Math.abs(v - n) < 1e-9)) cueSeconds.push(n);
+      }
+      cueSeconds.sort((a, b) => a - b);
+      if (cueSeconds.length === 0) {
+        $('#siteErr').textContent = '检测方式为 cueblock 时，至少填写一个插播位时段（如 600,1820）';
+        return;
+      }
+      const cueWin = $('#f-cuewindow').value.trim() === '' ? 8 : Number($('#f-cuewindow').value);
+      if (!isFinite(cueWin) || cueWin < 0) { $('#siteErr').textContent = 'cue 窗口必须是非负数字（秒）'; return; }
+      const cueMaxSec = $('#f-cuemaxsec').value.trim() === '' ? 35 : Number($('#f-cuemaxsec').value);
+      if (!isFinite(cueMaxSec) || cueMaxSec <= 0) { $('#siteErr').textContent = '插播块时长上限必须是大于 0 的数字（秒）'; return; }
+      const cueMaxSegs = $('#f-cuemaxsegs').value.trim() === '' ? 5 : Number($('#f-cuemaxsegs').value);
+      if (!Number.isInteger(cueMaxSegs) || cueMaxSegs < 1) { $('#siteErr').textContent = '插播块片数上限必须是大于等于 1 的整数'; return; }
+      cueRule.cue_seconds = cueSeconds;
+      cueRule.cue_window = cueWin;
+      cueRule.cue_max_block_sec = cueMaxSec;
+      cueRule.cue_max_block_segs = cueMaxSegs;
+    }
     const data = {
       id: (window._editingSite && window._editingSite.id) || '',
       name,
       parse_type: $('#f-parsetype').value,
-      detect_mode: $('#f-detectmode').value,
+      detect_mode: detectMode,
+      cue_trim_mode: $('#f-cuetrim').value,
+      ...cueRule,
       url_prefixes: prefixes,
       url_regexes: urlRegexes,
       url_prefix: (prefixes[0] || ''),
@@ -1579,6 +1633,7 @@ function cleanTypeName(v) {
     if (s.cache_subdir) $('#f-subdir').value = s.cache_subdir;
     if (s.parse_type) $('#f-parsetype').value = s.parse_type;
     if (s.detect_mode) $('#f-detectmode').value = s.detect_mode;
+    syncCueFields();
     if (s.index_mode) $('#f-indexmode').value = s.index_mode;
     if (s.stream_pick) $('#f-streampick').value = s.stream_pick;
     if (s.fixed_sub) $('#f-fixedsub').value = s.fixed_sub;
@@ -2085,7 +2140,7 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
       + '<div id="dsBNewWrap"' + (mode === 'append' ? ' class="hidden"' : '') + '>'
       + '<div class="ds-row2">'
       + '<label class="ds-f"><span>检测方式</span><select id="dsBDetect">'
-      + [['sequence', 'TS 序列连贯性'], ['fingerprint', '特征码匹配'], ['blockcut', '广告块截断'], ['slicebatch', '切片批次'], ['shortblock', '孤立短块']].map(o =>
+      + [['sequence', 'TS 序列连贯性'], ['fingerprint', '特征码匹配'], ['blockcut', '广告块截断'], ['slicebatch', '切片批次'], ['shortblock', '孤立短块'], ['cueblock', '插播时段短块']].map(o =>
           '<option value="' + o[0] + '"' + (o[0] === 'sequence' ? ' selected' : '') + '>' + o[1] + '</option>').join('')
       + '</select></label>'
       + '<label class="ds-f"><span>索引模式</span><select id="dsBIndex">'
@@ -2275,7 +2330,7 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
       + '<button type="button" class="btn btn-ghost btn-sm" id="dsAddRegex">＋ 添加正则</button></label>'
       + '<div class="ds-row2">'
       + '<label class="ds-f"><span>检测方式</span><select id="dsRDetect">'
-      + [['sequence', 'TS 序列连贯性'], ['fingerprint', '特征码匹配'], ['blockcut', '广告块截断'], ['slicebatch', '切片批次'], ['shortblock', '孤立短块']].map(o =>
+      + [['sequence', 'TS 序列连贯性'], ['fingerprint', '特征码匹配'], ['blockcut', '广告块截断'], ['slicebatch', '切片批次'], ['shortblock', '孤立短块'], ['cueblock', '插播时段短块']].map(o =>
           '<option value="' + o[0] + '"' + (dm === o[0] ? ' selected' : '') + '>' + o[1] + '</option>').join('')
       + '</select></label>'
       + '<label class="ds-f"><span>索引模式</span><select id="dsRIndex">'
@@ -2772,6 +2827,11 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
               <button class="btn btn-ghost btn-sm" id="mkrCuts" title="用 ffmpeg 检测该段画面切点，列出候选起止秒">列出切点</button>
               <button class="btn btn-ghost btn-sm" id="mkrLookStart" title="按“起秒”定位原始画面并暂停">看起点</button>
               <button class="btn btn-ghost btn-sm" id="mkrLookEnd" title="按“止秒”定位原始画面并暂停">看终点</button>
+              <button class="btn btn-ghost btn-sm" id="mkrGrabStart" title="不依赖服务端切点：把当前原始画面时间写入起秒">取当前为起点</button>
+              <button class="btn btn-ghost btn-sm" id="mkrGrabEnd" title="不依赖服务端切点：把当前原始画面时间写入止秒">取当前为终点</button>
+              <button class="btn btn-ghost btn-sm" id="mkrPrev" title="原始单段后退 0.04 秒（约 1 帧）">上一帧</button>
+              <button class="btn btn-ghost btn-sm" id="mkrNext" title="原始单段前进 0.04 秒（约 1 帧）">下一帧</button>
+              <button class="btn btn-ghost btn-sm" id="mkrFixFF" title="Linux 服务器一键安装/修复 ffmpeg（无需执行 .sh 脚本）">一键修复 ffmpeg</button>
             </div>
             <div id="mkrCutBox" class="mk-cuts" style="display:none;"></div>
             <div class="mark-bar" id="markBar"></div>
@@ -2866,6 +2926,16 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
     if (mls) mls.addEventListener('click', () => previewRawAt('start'));
     const mle = box.querySelector('#mkrLookEnd');
     if (mle) mle.addEventListener('click', () => previewRawAt('end'));
+    const mgs = box.querySelector('#mkrGrabStart');
+    if (mgs) mgs.addEventListener('click', () => grabRawTime('start'));
+    const mge = box.querySelector('#mkrGrabEnd');
+    if (mge) mge.addEventListener('click', () => grabRawTime('end'));
+    const mpv = box.querySelector('#mkrPrev');
+    if (mpv) mpv.addEventListener('click', () => stepRawVideo(-0.04));
+    const mnx = box.querySelector('#mkrNext');
+    if (mnx) mnx.addEventListener('click', () => stepRawVideo(0.04));
+    const mfx = box.querySelector('#mkrFixFF');
+    if (mfx) mfx.addEventListener('click', installFFmpegFromUI);
 
     const hits = d.hits || [];
     $$('.hit-btn').forEach(b => b.addEventListener('click', () => gotoHit(parseInt(b.dataset.i, 10))));
@@ -3031,7 +3101,10 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
     boxEl.innerHTML = '<div class="mk-tip">正在分析第 ' + idx + ' 段画面切点（首次需下载/解码该段，约 1–3 秒）…</div>';
     const r = await api('/api/test/cuts?token=' + encodeURIComponent(testData.token) + '&i=' + idx);
     if (!r || r.code !== 200) {
-      boxEl.innerHTML = '<div class="mk-tip" style="color:var(--danger)">' + esc((r && r.msg) || '切点分析失败') + '</div>';
+      boxEl.innerHTML = '<div class="mk-tip" style="color:var(--danger)">' + esc((r && r.msg) || '切点分析失败') + '</div>' +
+        '<div class="mk-tip" style="margin-top:4px;">不用等它：先点「看起点」加载第 ' + idx + ' 段原始画面，拖到广告边界附近，' +
+        '用「上一帧 / 下一帧」逐帧对准，再点「取当前为起点 / 取当前为终点」即可直接选区间。' +
+        'Linux 服务器也可点「一键修复 ffmpeg」（自动安装 Debian 官方 ffmpeg，无需执行 .sh 脚本）。</div>';
       return;
     }
     renderCutCandidates(idx, (r.data && r.data.cuts) || []);
@@ -3075,6 +3148,26 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
     }));
   }
 
+  // 后台一键安装/修复 ffmpeg（无需在宝塔执行 .sh 脚本）；成功后自动重试切点。
+  async function installFFmpegFromUI() {
+    const boxEl = $('#mkrCutBox');
+    if (boxEl) {
+      boxEl.style.display = 'block';
+      boxEl.innerHTML = '<div class="mk-tip">正在安装/修复系统 ffmpeg（约 10–60 秒，需要服务器可执行 apt-get/yum/apk）…</div>';
+    }
+    const r = await api('/api/system/install-ffmpeg', { method: 'POST', body: {} });
+    if (!r || r.code !== 200) {
+      const msg = (r && r.msg) || '安装失败';
+      const out = (r && r.output) ? '\n' + r.output : '';
+      if (boxEl) boxEl.innerHTML = '<div class="mk-tip" style="color:var(--danger);white-space:pre-wrap;">' + esc(msg + out) + '</div>' +
+        '<div class="mk-tip">仍可直接用「看起点」+「上一帧/下一帧」+「取当前为起点/终点」手选，不依赖服务端 ffmpeg。</div>';
+      toast('一键修复失败，请查看结果详情', 'err');
+      return;
+    }
+    toast('ffmpeg 已安装并验活，正在重新列出切点…', 'ok');
+    if (typeof loadCutCandidates === 'function') loadCutCandidates();
+  }
+
   // 按“起秒/止秒”定位原始画面并暂停；强制 raw=1，避免已被裁剪的段把时间轴重映射。
   function previewRawAt(which) {
     const idx = parseInt(($('#mkrIdx') || {}).value || '', 10);
@@ -3084,6 +3177,12 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
     if (!testData || !testData.token) { toast('请先完成解析', 'err'); return; }
     const u = adminPath() + '/api/test/segment?token=' + encodeURIComponent(testData.token) +
       '&i=' + idx + '&raw=1';
+    hlsMode = 'raw-single';
+    hlsSegIdx = idx;
+    hlsLoadedType = '';
+    $$('.src-btn').forEach(x => x.classList.remove('on'));
+    const pm = $('#playMode');
+    if (pm) pm.textContent = '原始单段 · 第 ' + idx + ' 段';
     loadHls(u, () => {
       const v = $('#previewVideo');
       if (!v) return;
@@ -3092,6 +3191,36 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
       else v.addEventListener('loadedmetadata', () => setTimeout(seek, 250), { once: true });
     });
     toast('已加载第 ' + idx + ' 段原始画面，定位到 ' + t.toFixed(3) + 's 并暂停', 'ok');
+  }
+
+  // 纯浏览器手选：不依赖服务端 ffmpeg，直接把当前原始画面的时间写入起/止秒。
+  function rawSingleReady(idx) {
+    if (!idx || hlsMode !== 'raw-single' || hlsSegIdx !== idx) {
+      toast('请先点「看起点」或「看终点」加载第 ' + idx + ' 段的原始画面，再逐帧定位', 'err');
+      return false;
+    }
+    return true;
+  }
+
+  function grabRawTime(role) {
+    const idx = parseInt(($('#mkrIdx') || {}).value || '', 10);
+    if (!rawSingleReady(idx)) return;
+    const v = $('#previewVideo'), sg = segByIdx(idx);
+    if (!v || !sg || v.readyState < 1) { toast('原始画面还没加载好，请稍等再取时间', 'err'); return; }
+    const t = Math.round(Math.min(Math.max(v.currentTime, 0), sg.dur) * 1000) / 1000;
+    const input = role === 'start' ? $('#mkrStart') : $('#mkrEnd');
+    if (input) input.value = t.toFixed(3);
+    toast('已把当前原始画面 ' + t.toFixed(3) + 's 设为' + (role === 'start' ? '起点' : '终点') + '；请用「看起点/看终点」或添加后再验证', 'ok');
+  }
+
+  function stepRawVideo(delta) {
+    const idx = parseInt(($('#mkrIdx') || {}).value || '', 10);
+    if (!rawSingleReady(idx)) return;
+    const v = $('#previewVideo'), sg = segByIdx(idx);
+    if (!v || !sg || v.readyState < 1) return;
+    v.pause();
+    const end = Math.min(sg.dur, Number.isFinite(v.duration) ? v.duration : sg.dur);
+    v.currentTime = Math.min(Math.max(v.currentTime + delta, 0), Math.max(0, end - 0.01));
   }
 
   // 区间输入框解析：支持 "105" 或 "105-120"
@@ -3252,20 +3381,164 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
     const list = Object.keys(segMarks).map(k => segMarks[k]).sort((a, b) => a.index - b.index);
     if (!list.length && !segRanges.length) { toast('请先标记片段或段内时间区间', 'err'); return; }
     learnModalOpen('规则学习建议', '<div class="ds-loading">正在分析标记…</div>', '');
-    const r = await api('/api/learn/suggest', {
+    const ranges = segRanges.slice().sort((a, b) => a.index - b.index || a.start - b.start);
+    const payload = {
       method: 'POST', body: {
         site_id: (testData && testData.site_id) || '', segs: list,
-        ranges: segRanges.slice().sort((a, b) => a.index - b.index || a.start - b.start)
+        ranges: ranges
       }
-    });
+    };
+    let r = await api('/api/learn/suggest', payload);
+    // 服务端 ffmpeg 不可用/崩溃时，自动改用浏览器画面采样生成模板，无需服务端解码。
+    if (r && r.code === 200 && ranges.length && !(r.data && r.data.templates && r.data.templates.length)) {
+      learnModalOpen('规则学习建议', '<div class="ds-loading">服务端媒体工具不可用，正在用浏览器原始画面生成模板（约需 10–30 秒）…</div>', '');
+      const browserTemplates = await captureBrowserTemplates(ranges);
+      payload.body.browser_templates = browserTemplates;
+      r = await api('/api/learn/suggest', payload);
+      if (browserTemplates.length && r && r.code === 200 && r.data && r.data.templates && r.data.templates.length) {
+        toast('已通过浏览器画面采样生成 ' + r.data.templates.length + ' 个模板（未使用服务端 ffmpeg）', 'ok');
+      }
+    }
     if (r.code !== 200) {
       learnModalOpen('规则学习建议', '<div class="empty" style="color:var(--danger)">' + esc(r.msg || '分析失败') + '</div>', '');
       return;
     }
     learnCache = r.data;
     learnCache.segs = list;
-    learnCache.ranges = segRanges.slice().sort((a, b) => a.index - b.index || a.start - b.start);
+    learnCache.ranges = ranges;
     renderLearn(r.data);
+  }
+
+  // 浏览器画面采样：完全不调用服务端 ffmpeg，用 <video>+canvas 生成 32x18 灰度模板。
+  function groupRangesForTemplate(ranges) {
+    const valid = ranges.filter(r => r.index > 0 && r.url && r.end > r.start && (!r.kind || r.kind === 'ad'));
+    valid.sort((a, b) => a.index - b.index || a.start - b.start);
+    const merged = [];
+    for (const r of valid) {
+      const last = merged[merged.length - 1];
+      if (last && last.index === r.index && r.start <= last.end + 0.10) {
+        last.end = Math.max(last.end, r.end);
+        continue;
+      }
+      merged.push({ index: r.index, dur: r.dur, start: r.start, end: r.end, url: r.url });
+    }
+    const groups = [];
+    for (const r of merged) {
+      const g = groups[groups.length - 1];
+      const prev = g && g[g.length - 1];
+      if (prev && r.index === prev.index + 1 && prev.end >= prev.dur - 0.15 && r.start <= 0.15) {
+        g.push(r);
+      } else {
+        groups.push([r]);
+      }
+    }
+    return groups;
+  }
+
+  async function captureBrowserTemplates(ranges) {
+    const groups = groupRangesForTemplate(ranges);
+    const out = [];
+    if (!groups.length || !testData || !testData.token) return out;
+    const v = document.createElement('video');
+    v.muted = true; v.playsInline = true; v.preload = 'auto'; v.style.display = 'none';
+    document.body.appendChild(v);
+    const canvas = document.createElement('canvas');
+    canvas.width = 32; canvas.height = 18;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    let hls = null;
+    try {
+      for (const grp of groups) {
+        const totalDur = grp.reduce((a, r) => a + (r.end - r.start), 0);
+        const step = 0.4;
+        const bySeg = new Map();
+        let offset = 0;
+        for (const r of grp) {
+          const adDur = r.end - r.start;
+          for (let s = 0; s < adDur; s += step) {
+            if (!bySeg.has(r.index)) bySeg.set(r.index, []);
+            bySeg.get(r.index).push({ time: offset + s, local: r.start + s });
+          }
+          offset += adDur;
+        }
+        const samples = [];
+        let failed = false;
+        for (const [idx, list] of bySeg) {
+          if (window.Hls) {
+            if (hls) { try { hls.destroy(); } catch (e) { /* noop */ } }
+            hls = new window.Hls({ enableWorker: true });
+            const u = adminPath() + '/api/test/segment?token=' + encodeURIComponent(testData.token) + '&i=' + idx + '&raw=1';
+            await new Promise((resolve, reject) => {
+              const timer = setTimeout(() => reject(new Error('超时')), 15000);
+              hls.on(window.Hls.Events.MANIFEST_PARSED, () => { clearTimeout(timer); resolve(); });
+              hls.on(window.Hls.Events.ERROR, (_, d) => { if (d && d.fatal) { clearTimeout(timer); reject(new Error(d.details || 'HLS 错误')); } });
+              hls.loadSource(u); hls.attachMedia(v);
+            });
+          } else {
+            v.src = adminPath() + '/api/test/segment?token=' + encodeURIComponent(testData.token) + '&i=' + idx + '&raw=1';
+            await new Promise((resolve, reject) => {
+              const timer = setTimeout(() => reject(new Error('超时')), 15000);
+              v.addEventListener('loadedmetadata', () => { clearTimeout(timer); resolve(); }, { once: true });
+              v.addEventListener('error', () => { clearTimeout(timer); reject(new Error('加载失败')); }, { once: true });
+            });
+          }
+          for (const item of list) {
+            const bytes = await seekAndGrabThumb(v, ctx, item.local);
+            if (!bytes) { failed = true; break; }
+            samples.push({ time: Math.round(item.time * 1000) / 1000, thumb: bytes });
+          }
+          if (failed) break;
+        }
+        if (!failed && samples.length >= 4) {
+          let sig = '';
+          for (let i = 0; i < samples.length; i += 5) sig += samples[i].thumb.slice(0, 24);
+          out.push({
+            id: 'tpl_browser_' + simpleHex(sig), version: 1, width: 32, height: 18,
+            frame_count: Math.round(totalDur * 25), fps: 25, duration: Math.round(totalDur * 1000) / 1000,
+            sample_every: step, samples: samples
+          });
+        }
+      }
+    } catch (e) {
+      toast('浏览器画面采样失败：' + (e && e.message ? e.message : e) + '；可改用「取当前为起点/终点」手选边界', 'err');
+    } finally {
+      if (hls) { try { hls.destroy(); } catch (e) { /* noop */ } }
+      v.remove();
+    }
+    return out;
+  }
+
+  function seekAndGrabThumb(video, ctx, t) {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (val) => { if (done) return; done = true; video.removeEventListener('seeked', onSeek); clearTimeout(timer); resolve(val); };
+      const onSeek = () => {
+        try {
+          ctx.drawImage(video, 0, 0, 32, 18);
+          const data = ctx.getImageData(0, 0, 32, 18).data;
+          const bytes = new Uint8Array(32 * 18);
+          for (let i = 0; i < bytes.length; i++) {
+            const p = i * 4;
+            bytes[i] = Math.round(data[p] * 0.299 + data[p + 1] * 0.587 + data[p + 2] * 0.114);
+          }
+          let bin = '';
+          for (let i = 0; i < bytes.length; i += 4096) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 4096));
+          finish(btoa(bin));
+        } catch (e) { finish(null); }
+      };
+      const timer = setTimeout(() => finish(null), 6000);
+      video.addEventListener('seeked', onSeek, { once: true });
+      try {
+        const target = Math.max(0, t);
+        if (Math.abs(video.currentTime - target) < 0.005) onSeek();
+        else video.currentTime = target;
+      } catch (e) { finish(null); }
+    });
+  }
+
+  function simpleHex(str) {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
+    return ('00000000' + (h >>> 0).toString(16)).slice(-8);
   }
 
   // 可选检测方式（与站点规则页 f-detectmode 保持一致）
@@ -3274,6 +3547,7 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
     { v: 'blockcut', t: 'blockcut（广告块尾部截断）' },
     { v: 'slicebatch', t: 'slicebatch（切片批次 mtime）' },
     { v: 'shortblock', t: 'shortblock（孤立短块）' },
+    { v: 'cueblock', t: 'cueblock（插播时段短块，约10/30分钟插播）' },
     { v: 'fingerprint', t: 'fingerprint（时长/路径特征为主判据）' },
     { v: 'both', t: 'both（指纹+哈希）' },
     { v: 'hash', t: 'hash（内容哈希）' },
@@ -3986,6 +4260,7 @@ let dsScanTimerId = 0;  // 扫描计时器句柄
     await api('/api/logout', { method: 'POST' });
     showApp(false);
   });
+  $('#f-detectmode').addEventListener('change', syncCueFields);
   $('#siteSaveBtn').addEventListener('click', saveSite);
   $('#probeBtn').addEventListener('click', runProbe);
   $('#addRegexBtn').addEventListener('click', () => addRegexRow(''));

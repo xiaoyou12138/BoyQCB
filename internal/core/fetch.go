@@ -17,16 +17,19 @@ func Fetch(client *http.Client, url, ua string, timeout time.Duration) (string, 
 // 相对地址必须基于最终地址解析：部分源站会把播放列表重定向到另一域名，
 // 重定向后的播放列表中的相对片段/子索引地址不能在原域名下解析。
 func FetchWithFinalURL(client *http.Client, url, ua string, timeout time.Duration) (string, string, error) {
+	span := StartSpan("Fetch.m3u8", "url", url)
 	if client == nil {
 		client = &http.Client{Timeout: timeout}
 	}
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
+		span.End("err", err.Error())
 		return "", url, err
 	}
 	req.Header.Set("User-Agent", ua)
 	resp, err := client.Do(req)
 	if err != nil {
+		span.End("err", err.Error())
 		return "", url, err
 	}
 	defer resp.Body.Close()
@@ -35,12 +38,15 @@ func FetchWithFinalURL(client *http.Client, url, ua string, timeout time.Duratio
 		finalURL = resp.Request.URL.String()
 	}
 	if resp.StatusCode != 200 {
+		span.End("status", resp.StatusCode)
 		return "", finalURL, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
+		span.End("err", err.Error())
 		return "", finalURL, err
 	}
+	span.End("bytes", len(body), "final", finalURL)
 	return string(body), finalURL, nil
 }
 

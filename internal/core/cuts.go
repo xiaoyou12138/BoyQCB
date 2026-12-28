@@ -1,28 +1,22 @@
 package core
 
 import (
-	"bytes"
-	"context"
 	"fmt"
-	"io"
 	"math"
 	"os"
-	"os/exec"
-	"regexp"
 	"sort"
-	"strconv"
-	"strings"
-	"time"
 )
 
-var (
-	ptsTimeRe    = regexp.MustCompile(`pts_time:([0-9]+(?:\.[0-9]+)?)`)
-	sceneScoreRe = regexp.MustCompile(`lavfi\.scene_score=([0-9]+(?:\.[0-9]+)?)`)
+const (
+	cutMinScore = 10.0 // 32x18 灰度帧平均绝对差阈值（0..255）
+	cutMinSep   = 0.20 // 两个候选切点的最小间隔（秒）
+	cutMaxCount = 14   // 最多返回多少个自动候选切点
 )
 
-// DetectShotCuts 用 ffmpeg 的场景切换检测找出片段内的候选切点（秒，相对该段第一帧）。
-// 返回的列表始终包含 0 与 dur，供测试页做“选择式”段内区间边界。
-// 这只是辅助定位：广告与正片的硬切通常会被检出，但快切/渐变素材可能遗漏。
+// DetectShotCuts 返回片段内候选画面切点（秒，相对该段第一帧；最终项是片段声明时长）。
+// 不再调用 ffmpeg 的 select(scene)/showinfo 滤镜（7.x 静态构建实测会 SIGSEGV），
+// 而是只用 ffmpeg 把画面解码成 32×18 灰度帧，在 Go 里计算相邻帧平均绝对差并取局部峰。
+// 返回值用于测试页“选择式”段内边界；切点只是辅助，最终边界请用看起点/看终点核对。
 func DetectShotCuts(ts []byte, dur float64) ([]float64, error) {
 	tmp, err := os.CreateTemp("", "qcb-cuts-*.ts")
 	if err != nil {
@@ -42,7 +36,7 @@ func DetectShotCuts(ts []byte, dur float64) ([]float64, error) {
 	return DetectShotCutsFile(name, dur)
 }
 
-// DetectShotCutsFile 同 DetectShotCuts，但输入为本地文件。
+// DetectShotCutsFile 同 DetectShotCuts，但输入为本地 TS 文件。
 func DetectShotCutsFile(path string, dur float64) ([]float64, error) {
 	if path == "" {
 		return nil, fmt.Errorf("缺少输入文件")
@@ -50,50 +44,86 @@ func DetectShotCutsFile(path string, dur float64) ([]float64, error) {
 	if dur <= 0 {
 		return nil, fmt.Errorf("片段时长无效")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "ffmpeg", "-hide_banner", "-v", "info", "-i", path, "-an",
-		"-vf", "select='gt(scene,0.25)',showinfo", "-vsync", "0", "-f", "null", "-")
-	cmd.Stdout = io.Discard
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	runErr := cmd.Run()
-	times, _ := parseShowinfo(stderr.String())
-	if len(times) == 0 && runErr != nil {
-		tail := stderr.String()
-		if len(tail) > 400 {
-			tail = tail[len(tail)-400:]
-		}
-		return nil, fmt.Errorf("ffmpeg 切点分析失败: %v %s", runErr, strings.TrimSpace(tail))
+	frames, count, fps, err := extractVideoFramesFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("ffmpeg 解码失败: %w", err)
 	}
-	cuts := make([]float64, 0, len(times)+2)
-	cuts = append(cuts, 0)
-	for _, t := range times {
+	return detectCutsFromFrames(frames, count, fps, dur)
+}
+
+func detectCutsFromFrames(frames []byte, count int, fps, dur float64) ([]float64, error) {
+	n := templateThumbW * templateThumbH
+	if count < 2 || len(frames) != count*n || fps <= 0 || dur <= 0 {
+		return nil, fmt.Errorf("视频帧数据无效")
+	}
+	diffs := make([]float64, count)
+	for i := 1; i < count; i++ {
+		sum := 0
+		a, b := i*n, (i-1)*n
+		for j := 0; j < n; j++ {
+			d := int(frames[a+j]) - int(frames[b+j])
+			if d < 0 {
+				d = -d
+			}
+			sum += d
+		}
+		diffs[i] = float64(sum) / float64(n)
+	}
+	type peak struct {
+		idx   int
+		score float64
+	}
+	peaks := make([]peak, 0, 32)
+	for i := 1; i < count-1; i++ {
+		if diffs[i] >= cutMinScore && diffs[i] >= diffs[i-1] && diffs[i] > diffs[i+1] {
+			// 局部峰：同一个硬切两侧相邻的帧差常同时很大，只保留较大的一侧。
+			peaks = append(peaks, peak{idx: i, score: diffs[i]})
+		}
+	}
+	sort.SliceStable(peaks, func(i, j int) bool {
+		if peaks[i].score != peaks[j].score {
+			return peaks[i].score > peaks[j].score
+		}
+		return peaks[i].idx < peaks[j].idx
+	})
+	selected := make([]int, 0, cutMaxCount)
+	for _, p := range peaks {
+		t := float64(p.idx) / fps
 		if t <= 0.02 || t >= dur-0.02 {
 			continue
 		}
-		// 场景分数低于 0.25 的已被 select 过滤；保留全部命中点。
 		if math.IsNaN(t) || math.IsInf(t, 0) {
 			continue
 		}
-		cuts = append(cuts, round3(t))
+		near := false
+		for _, idx := range selected {
+			if math.Abs(t-float64(idx)/fps) < cutMinSep {
+				near = true
+				break
+			}
+		}
+		if near {
+			continue
+		}
+		selected = append(selected, p.idx)
+		if len(selected) >= cutMaxCount {
+			break
+		}
+	}
+	cuts := make([]float64, 0, len(selected)+2)
+	cuts = append(cuts, 0)
+	for _, idx := range selected {
+		cuts = append(cuts, round3(float64(idx)/fps))
 	}
 	cuts = append(cuts, round3(dur))
 	sort.Float64s(cuts)
 	out := cuts[:0]
 	for _, t := range cuts {
-		if t < 0 {
-			t = 0
-		}
-		if t > dur {
-			t = dur
-		}
 		if len(out) == 0 || t-out[len(out)-1] > 0.05 {
 			out = append(out, t)
 		}
 	}
-	// 端点必须存在（浮点取整后可能被去重掉）。
-	if len(out) == 0 || out[0] != 0 {
+	if out[0] != 0 {
 		out = append([]float64{0}, out...)
 	}
 	if out[len(out)-1] < dur-0.001 {
@@ -102,21 +132,4 @@ func DetectShotCutsFile(path string, dur float64) ([]float64, error) {
 		out[len(out)-1] = round3(dur)
 	}
 	return out, nil
-}
-
-func parseShowinfo(s string) (times, scores []float64) {
-	for _, line := range strings.Split(s, "\n") {
-		if m := ptsTimeRe.FindStringSubmatch(line); m != nil {
-			if v, err := strconv.ParseFloat(m[1], 64); err == nil {
-				times = append(times, v)
-			}
-			continue
-		}
-		if m := sceneScoreRe.FindStringSubmatch(line); m != nil {
-			if v, err := strconv.ParseFloat(m[1], 64); err == nil {
-				scores = append(scores, v)
-			}
-		}
-	}
-	return times, scores
 }

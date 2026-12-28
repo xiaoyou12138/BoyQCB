@@ -3,7 +3,6 @@ package core
 import (
 	"crypto/md5"
 	"encoding/hex"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,11 +49,24 @@ func (c *Cache) Hit(subdir, key string) (bool, time.Time) {
 // Write 原子写入缓存（tmp + rename，防并发写坏）
 func (c *Cache) Write(subdir, key, content string) error {
 	p := c.Path(subdir, key)
-	if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	tmp := fmt.Sprintf("%s.tmp%d", p, os.Getpid())
-	if err := os.WriteFile(tmp, []byte(content), 0644); err != nil {
+	// 后台扫描完成后重建净化列表时，前台请求也可能在同一 key 上写缓存。
+	// 临时文件名必须每次唯一，不能只用 pid：同进程两个 goroutine 共用 .tmp<pid>
+	// 会互相截断，rename 失败时还可能让另一个请求拿到半份 M3U8。
+	f, err := os.CreateTemp(dir, filepath.Base(p)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := f.WriteString(content); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
 		return err
 	}
 	return os.Rename(tmp, p)
